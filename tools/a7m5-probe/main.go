@@ -39,6 +39,10 @@ type commonFlags struct {
 	jsonOutput      string
 	sonyHandshake   bool
 	includeRawCodes bool
+	sshUser         string
+	sshPassword     string
+	sshFingerprint  string
+	sshPort         int
 }
 
 type probeReport struct {
@@ -203,10 +207,26 @@ type evidenceInitReport struct {
 }
 
 type cameraSession struct {
-	client *ptpip.Client
-	device *ptpip.DeviceInfo
-	sony   *ptpip.SonyExtInfo
-	addr   string
+	client    *ptpip.Client
+	sshDialer *ptpip.SSHDialer
+	device    *ptpip.DeviceInfo
+	sony      *ptpip.SonyExtInfo
+	addr      string
+}
+
+func (s *cameraSession) Close() error {
+	var firstErr error
+	if s.client != nil {
+		if err := s.client.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if s.sshDialer != nil {
+		if err := s.sshDialer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func main() {
@@ -229,6 +249,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runDownloadJPEG(args[1:], stdout, stderr)
 	case "capture-once":
 		return runCaptureOnce(args[1:], stdout, stderr)
+	case "live-view":
+		return runLiveView(args[1:], stdout, stderr)
 	case "diagnose":
 		return runDiagnose(args[1:], stdout, stderr)
 	case "evidence-init":
@@ -248,6 +270,7 @@ Commands:
   list           List contents through Sony 0x923B/0x923C without downloading.
   download-jpeg  Download the newest JPEG original using 0x923D.
   capture-once   Send one S1/S2 shutter sequence; requires --confirm-shutter.
+  live-view      Sample live-view frames for a duration (LIVE-01 feasibility).
   diagnose       Check camera TCP ports and local network interfaces.
   evidence-init  Create a structured Step 1 evidence directory and manifest.
 
@@ -260,6 +283,10 @@ Common options:
   --deadline 90s          Overall command deadline.
   --json-out <path>       Also write the JSON report to a file.
   --sony-handshake        Run the Sony SDIO capability handshake in probe.
+  --ssh-user <user>       Enable built-in SSH tunnel (Access Authentication user).
+  --ssh-password <pass>   SSH password (or set A7M5_SSH_PASSWORD env var).
+  --ssh-fingerprint <fp>  Camera SSH host key fingerprint (SHA256:...).
+  --ssh-port <port>       Camera SSH port, default 22.
 
 Examples:
   a7m5-probe probe --host 192.168.122.1 --json-out artifacts/a7m5-probe.json
@@ -286,6 +313,10 @@ func addCommonFlags(fs *flag.FlagSet, stderr io.Writer) *commonFlags {
 	fs.StringVar(&cf.jsonOutput, "json-out", "", "also write JSON report to this path")
 	fs.BoolVar(&cf.sonyHandshake, "sony-handshake", false, "run Sony SDIO handshake during probe")
 	fs.BoolVar(&cf.includeRawCodes, "include-raw-codes", true, "include advertised operation/property code lists")
+	fs.StringVar(&cf.sshUser, "ssh-user", "", "camera Access Authentication SSH username (enables built-in SSH tunnel)")
+	fs.StringVar(&cf.sshPassword, "ssh-password", "", "camera Access Authentication SSH password (or A7M5_SSH_PASSWORD env)")
+	fs.StringVar(&cf.sshFingerprint, "ssh-fingerprint", "", "camera SSH host key fingerprint (SHA256:...)")
+	fs.IntVar(&cf.sshPort, "ssh-port", 22, "camera SSH port")
 	return cf
 }
 
@@ -301,7 +332,7 @@ func runProbe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer session.client.Close()
+	defer session.Close()
 
 	d := session.device
 	report := probeReport{
@@ -354,7 +385,7 @@ func runList(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer session.client.Close()
+	defer session.Close()
 	slots, err := collectSonyContents(ctx, session, uint32(*slot))
 	if err != nil && len(slots) == 0 {
 		return err
@@ -385,7 +416,7 @@ func runDownloadJPEG(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer session.client.Close()
+	defer session.Close()
 	slots, listErr := collectSonyContents(ctx, session, uint32(*slot))
 	candidate, ok := newestJPEG(slots)
 	if !ok {
@@ -419,7 +450,7 @@ func runCaptureOnce(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer session.client.Close()
+	defer session.Close()
 
 	report, captureErr := executeCaptureOnce(ctx, session, *autofocus, *eventWait)
 	reportErr := writeReport(stdout, cf.jsonOutput, report)
@@ -496,6 +527,128 @@ collect:
 		report.Status = "capture_confirmation_observed"
 	}
 	return report, nil
+}
+
+type liveViewReport struct {
+	GeneratedAtUTC      string  `json:"generated_at_utc"`
+	Address             string  `json:"address"`
+	Model               string  `json:"model"`
+	DeviceVersion       string  `json:"device_version"`
+	RequestedDurationMS int64   `json:"requested_duration_ms"`
+	ElapsedMS           float64 `json:"elapsed_ms"`
+	FirstFrameLatencyMS float64 `json:"first_frame_latency_ms,omitempty"`
+	FramesReceived      int     `json:"frames_received"`
+	ValidJPEGFrames     int     `json:"valid_jpeg_frames"`
+	MetaFramesReceived  int     `json:"meta_frames_received"`
+	TotalBytes          int64   `json:"total_bytes"`
+	MinFrameBytes       int     `json:"min_frame_bytes,omitempty"`
+	MaxFrameBytes       int     `json:"max_frame_bytes,omitempty"`
+	AverageFPS          float64 `json:"average_fps"`
+	SavedFramePath      string  `json:"saved_frame_path,omitempty"`
+	SavedFrameSHA256    string  `json:"saved_frame_sha256,omitempty"`
+	StopReason          string  `json:"stop_reason"`
+	EvidenceBoundary    string  `json:"evidence_boundary"`
+}
+
+func runLiveView(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("live-view", flag.ContinueOnError)
+	cf := addCommonFlags(fs, stderr)
+	duration := fs.Duration("duration", 10*time.Second, "how long to sample live-view frames")
+	saveFrame := fs.String("save-frame", "", "optional path to save the first valid JPEG frame")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *duration <= 0 {
+		return errors.New("--duration must be positive")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cf.deadline)
+	defer cancel()
+	session, err := openCamera(ctx, cf, true)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	startOpen := time.Now()
+	lv, err := session.client.SonyOpenLiveView(ctx)
+	if err != nil {
+		return fmt.Errorf("SonyOpenLiveView: %w", err)
+	}
+	defer lv.Close()
+
+	streamCtx, streamCancel := context.WithTimeout(ctx, *duration)
+	defer streamCancel()
+	go func() {
+		<-streamCtx.Done()
+		_ = lv.Close()
+	}()
+
+	report := liveViewReport{
+		GeneratedAtUTC:      time.Now().UTC().Format(time.RFC3339Nano),
+		Address:             session.addr,
+		Model:               session.device.Model,
+		DeviceVersion:       session.device.DeviceVersion,
+		RequestedDurationMS: duration.Milliseconds(),
+		EvidenceBoundary:    "Live-view stream frame count and JPEG signature verification only; end-to-end display latency requires external clock/camera measurement.",
+	}
+
+	var firstFrameTime time.Time
+	saved := false
+	for {
+		frame, nextErr := lv.Next()
+		if nextErr != nil {
+			if streamCtx.Err() != nil {
+				report.StopReason = "duration_elapsed"
+			} else {
+				report.StopReason = fmt.Sprintf("stream_error: %v", nextErr)
+			}
+			break
+		}
+		now := time.Now()
+		if report.FramesReceived == 0 {
+			firstFrameTime = now
+			report.FirstFrameLatencyMS = float64(firstFrameTime.Sub(startOpen).Microseconds()) / 1000.0
+		}
+		report.FramesReceived++
+		frameLen := len(frame.JPEG)
+		report.TotalBytes += int64(frameLen)
+		if report.MinFrameBytes == 0 || frameLen < report.MinFrameBytes {
+			report.MinFrameBytes = frameLen
+		}
+		if frameLen > report.MaxFrameBytes {
+			report.MaxFrameBytes = frameLen
+		}
+		if len(frame.Meta) > 0 {
+			report.MetaFramesReceived++
+		}
+		isJPEG := frameLen >= 3 && frame.JPEG[0] == 0xFF && frame.JPEG[1] == 0xD8 && frame.JPEG[2] == 0xFF
+		if isJPEG {
+			report.ValidJPEGFrames++
+			if *saveFrame != "" && !saved {
+				if err := os.MkdirAll(filepath.Dir(*saveFrame), 0o755); err != nil && filepath.Dir(*saveFrame) != "." {
+					return fmt.Errorf("create frame directory: %w", err)
+				}
+				if err := os.WriteFile(*saveFrame, frame.JPEG, 0o644); err != nil {
+					return fmt.Errorf("write sample frame: %w", err)
+				}
+				sum := sha256.Sum256(frame.JPEG)
+				report.SavedFramePath = *saveFrame
+				report.SavedFrameSHA256 = hex.EncodeToString(sum[:])
+				saved = true
+			}
+		}
+		if streamCtx.Err() != nil {
+			report.StopReason = "duration_elapsed"
+			break
+		}
+	}
+
+	elapsed := time.Since(startOpen)
+	report.ElapsedMS = float64(elapsed.Microseconds()) / 1000.0
+	if elapsed.Seconds() > 0 {
+		report.AverageFPS = float64(report.FramesReceived) / elapsed.Seconds()
+	}
+	return writeReport(stdout, cf.jsonOutput, report)
 }
 
 func runDiagnose(args []string, stdout, stderr io.Writer) error {
@@ -736,17 +889,41 @@ func openCamera(ctx context.Context, cf *commonFlags, withSonyHandshake bool) (*
 		return nil, errors.New("--session must be a non-zero uint32")
 	}
 	addr := net.JoinHostPort(cf.host, cf.port)
-	client, err := ptpip.Dial(ctx, addr, ptpip.Options{
+	opts := ptpip.Options{
 		Name:        "SonyFastConnect a7m5-probe",
 		DialTimeout: cf.connectTimeout,
 		IOTimeout:   cf.ioTimeout,
-	})
+	}
+	var sshDialer *ptpip.SSHDialer
+	if strings.TrimSpace(cf.sshUser) != "" {
+		password := cf.sshPassword
+		if password == "" {
+			password = os.Getenv("A7M5_SSH_PASSWORD")
+		}
+		if password == "" {
+			return nil, errors.New("--ssh-password or A7M5_SSH_PASSWORD is required when --ssh-user is set")
+		}
+		if strings.TrimSpace(cf.sshFingerprint) == "" {
+			return nil, errors.New("--ssh-fingerprint is required when --ssh-user is set (e.g. SHA256:...)")
+		}
+		sshDialer = ptpip.NewSSHDialer(ptpip.SSHConfig{
+			User:        strings.TrimSpace(cf.sshUser),
+			Password:    password,
+			Fingerprint: strings.TrimSpace(cf.sshFingerprint),
+			Port:        cf.sshPort,
+		})
+		opts.DialContext = sshDialer.DialContext
+	}
+	client, err := ptpip.Dial(ctx, addr, opts)
 	if err != nil {
+		if sshDialer != nil {
+			_ = sshDialer.Close()
+		}
 		return nil, fmt.Errorf("PTP/IP handshake %s: %w", addr, err)
 	}
-	session := &cameraSession{client: client, addr: addr}
+	session := &cameraSession{client: client, sshDialer: sshDialer, addr: addr}
 	fail := func(err error) (*cameraSession, error) {
-		client.Close()
+		_ = session.Close()
 		return nil, err
 	}
 	device, err := client.GetDeviceInfo(ctx)
