@@ -1,9 +1,18 @@
 import Foundation
 
-/// Live-view JPEG frame stream from Sony A7M5 HTTP port 60152 (via SSH tunnel).
+/// Framing format for Sony HTTP LiveView streams.
+public enum SonyLiveViewFrameFormat: Sendable {
+    /// A7M5 / Creators' App PTP/IP HTTP port 60152 (16-byte LE header: imgOff, imgLen, metaOff, metaLen).
+    case sonyPTP16Byte
+    /// a6400 / Imaging Edge ScalarWebAPI `startLiveview` (8-byte common header 0xFF + 128-byte payload header 0x24356879).
+    case scalarWebAPI
+}
+
+/// Live-view JPEG frame stream for Sony A7M5 (port 60152 via SSH) and a6400 (ScalarWebAPI HTTP).
 /// Implemented as an `actor` for data-race safety, using buffered chunk reads and zero-extra-copy framing.
 public actor SonyLiveViewStream {
     private let transport: any ByteStreamTransport
+    private let format: SonyLiveViewFrameFormat
     private var closed = false
     private var readBuffer = Data()
     private var readOffset: Int = 0
@@ -13,19 +22,27 @@ public actor SonyLiveViewStream {
     private static let crlf = Data([0x0D, 0x0A])
     private static let headerDelimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
 
-    public init(transport: any ByteStreamTransport, initialBody: Data = Data(), isChunked: Bool = false) {
+    public init(
+        transport: any ByteStreamTransport,
+        initialBody: Data = Data(),
+        isChunked: Bool = false,
+        format: SonyLiveViewFrameFormat = .sonyPTP16Byte
+    ) {
         self.transport = transport
         self.readBuffer = initialBody
         self.isChunked = isChunked
+        self.format = format
     }
 
     public static func open(
+        host: String = "127.0.0.1",
         localPort: UInt16,
         requestPath: String,
         hostHeader: String,
-        dialer: any ByteStreamDialer
+        dialer: any ByteStreamDialer,
+        format: SonyLiveViewFrameFormat = .sonyPTP16Byte
     ) async throws -> SonyLiveViewStream {
-        let transport = try await dialer.dial(host: "127.0.0.1", port: localPort)
+        let transport = try await dialer.dial(host: host, port: localPort)
         do {
             let req = "GET \(requestPath) HTTP/1.1\r\nHost: \(hostHeader)\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n"
             print("[SonyFastConnect][LiveView] Sending HTTP GET \(requestPath)")
@@ -54,7 +71,7 @@ public actor SonyLiveViewStream {
 
             let chunked = headerText.lowercased().contains("transfer-encoding: chunked")
             let leftover = raw.subdata(in: endRange.upperBound..<raw.endIndex)
-            return SonyLiveViewStream(transport: transport, initialBody: leftover, isChunked: chunked)
+            return SonyLiveViewStream(transport: transport, initialBody: leftover, isChunked: chunked, format: format)
         } catch {
             await transport.close()
             throw error
@@ -64,6 +81,15 @@ public actor SonyLiveViewStream {
     /// Reads the next JPEG frame from the live-view stream.
     public func nextJPEGFrame() async throws -> Data {
         guard !closed else { throw PTPIPError.transportClosed }
+        switch format {
+        case .sonyPTP16Byte:
+            return try await nextPTP16ByteFrame()
+        case .scalarWebAPI:
+            return try await nextScalarWebAPIFrame()
+        }
+    }
+
+    private func nextPTP16ByteFrame() async throws -> Data {
         let header = try await readBodyBytes(16)
         var r = PTPBinaryReader(data: header)
         let imgOff = Int(try r.readUInt32())
@@ -91,6 +117,50 @@ public actor SonyLiveViewStream {
             return body
         }
         return body.subdata(in: (body.startIndex + relStart)..<(body.startIndex + relEnd))
+    }
+
+    /// Parses Sony Camera Remote API / ScalarWebAPI binary LiveView packets:
+    /// 8-byte common header (0xFF, payloadType, seq BE16, timestamp BE32) +
+    /// 128-byte payload header (0x24 0x35 0x68 0x79, jpegSize BE24, paddingSize U8, reserved...) +
+    /// payload bytes + padding bytes.
+    private func nextScalarWebAPIFrame() async throws -> Data {
+        while !closed {
+            let common = try await readBodyBytes(8)
+            let base = common.startIndex
+            guard common[base] == 0xFF else {
+                throw PTPIPError.malformedPayload("Invalid ScalarWebAPI LiveView start byte: 0x\(String(common[base], radix: 16))")
+            }
+            let payloadType = common[base + 1]
+
+            let payloadHeader = try await readBodyBytes(128)
+            let pBase = payloadHeader.startIndex
+            guard payloadHeader[pBase] == 0x24,
+                  payloadHeader[pBase + 1] == 0x35,
+                  payloadHeader[pBase + 2] == 0x68,
+                  payloadHeader[pBase + 3] == 0x79 else {
+                throw PTPIPError.malformedPayload("Invalid ScalarWebAPI LiveView payload header magic")
+            }
+
+            let dataSize = (Int(payloadHeader[pBase + 4]) << 16)
+                         | (Int(payloadHeader[pBase + 5]) << 8)
+                         |  Int(payloadHeader[pBase + 6])
+            let paddingSize = Int(payloadHeader[pBase + 7])
+
+            guard dataSize >= 0, dataSize <= 8 * 1024 * 1024 else {
+                throw PTPIPError.malformedPayload("Invalid ScalarWebAPI LiveView payload size: \(dataSize)")
+            }
+
+            let payload = dataSize > 0 ? try await readBodyBytes(dataSize) : Data()
+            if paddingSize > 0 {
+                _ = try await readBodyBytes(paddingSize)
+            }
+
+            // 0x01 = LiveView JPEG image; 0x02 = Frame Info metadata (skip and read next packet)
+            if payloadType == 0x01 {
+                return payload
+            }
+        }
+        throw PTPIPError.transportClosed
     }
 
     public func close() async {

@@ -1,0 +1,680 @@
+#if os(iOS) && canImport(SwiftUI) && canImport(UIKit)
+import SwiftUI
+import UIKit
+import Photos
+import CoreLocation
+import UniformTypeIdentifiers
+import SonyProtocolCore
+
+/// In-memory recipe clipboard for 1-tap Copy/Paste grading across photos in the same session.
+@MainActor
+final class RAWGradingClipboard {
+    static let shared = RAWGradingClipboard()
+    var savedAdjustments: RAWGradingAdjustments?
+    var savedLUT: ParsedCubeLUT?
+}
+
+/// Source for launching the ARW / Photo Color Grading Studio.
+enum RAWEditorSource: Identifiable {
+    case cameraItem(CameraMediaItem, any SonyCameraClient)
+    case localFile(URL)
+
+    var id: String {
+        switch self {
+        case .cameraItem(let item, _): return "cam:\(item.uniqueKey)"
+        case .localFile(let url):      return "file:\(url.path)"
+        }
+    }
+
+    var displayTitle: String {
+        switch self {
+        case .cameraItem(let item, _): return item.displayFileName
+        case .localFile(let url):      return url.lastPathComponent
+        }
+    }
+}
+
+private enum EditorTab: String, CaseIterable {
+    case presets = "预设"
+    case light = "光影"
+    case color = "色彩"
+    case detail = "降噪与细节"
+}
+
+/// Dark-room 14-bit Sony ARW & JPEG Color Grading Studio powered by LibRaw + Metal CoreImage.
+struct RAWColorEditorView: View {
+    let source: RAWEditorSource
+    let gpsLocation: CLLocation?
+    let onClose: () -> Void
+
+    @State private var engine = RAWColorGradingEngine()
+    @State private var metadata: RAWPhotoMetadata?
+    @State private var previewImage: UIImage?
+    @State private var originalImage: UIImage?
+    @State private var histogramBins: [Float] = []
+
+    @State private var adjustments: RAWGradingAdjustments = .neutral
+    @State private var activePreset: RAWColorPreset = .original
+    @State private var activeLUT: ParsedCubeLUT?
+    @State private var selectedTab: EditorTab = .presets
+    @State private var showHistogram: Bool = true
+    @State private var isComparingOriginal: Bool = false
+
+    @State private var loadingStage: String? = "正在准备图像..."
+    @State private var errorMessage: String?
+    @State private var isExporting: Bool = false
+    @State private var toastText: String?
+    @State private var showLUTImporter: Bool = false
+    @State private var renderTask: Task<Void, Never>?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                topToolbar
+
+                // Preview Canvas
+                ZStack {
+                    if let displayImg = isComparingOriginal ? (originalImage ?? previewImage) : previewImage {
+                        Image(uiImage: displayImg)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { _ in
+                                        if !isComparingOriginal {
+                                            isComparingOriginal = true
+                                        }
+                                    }
+                                    .onEnded { _ in
+                                        isComparingOriginal = false
+                                    }
+                            )
+                    } else if let err = errorMessage {
+                        VStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.largeTitle)
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.85))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                            Button("重试") {
+                                Task { await loadSource() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    } else {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .scaleEffect(1.2)
+                                .tint(.white)
+                            Text(loadingStage ?? "正在解码...")
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                    }
+
+                    // Top-left Before/After badge & Top-right Live Histogram
+                    VStack {
+                        HStack(alignment: .top) {
+                            if isComparingOriginal {
+                                Text("原图对比")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(.yellow)
+                                    .clipShape(Capsule())
+                            } else if previewImage != nil {
+                                Text("长按画面对比原图")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.black.opacity(0.4))
+                                    .clipShape(Capsule())
+                            }
+                            Spacer()
+                            if showHistogram && !histogramBins.isEmpty {
+                                EditorHistogramView(bins: histogramBins)
+                                    .frame(width: 112, height: 42)
+                                    .padding(5)
+                                    .background(.black.opacity(0.55))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                        Spacer()
+                        if let toast = toastText {
+                            Text(toast)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.black.opacity(0.78))
+                                .clipShape(Capsule())
+                                .padding(.bottom, 10)
+                                .transition(.opacity)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // Bottom Grading Deck
+                if previewImage != nil {
+                    gradingDeck
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task {
+            await loadSource()
+        }
+        .onChange(of: adjustments) { _, _ in
+            scheduleRender()
+        }
+        .onChange(of: activeLUT) { _, _ in
+            scheduleRender()
+        }
+        .fileImporter(
+            isPresented: $showLUTImporter,
+            allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                do {
+                    let lut = try ParsedCubeLUT.parse(from: url)
+                    activeLUT = lut
+                    showToast("已加载 LUT：\(lut.name) (\(lut.dimension)³)")
+                } catch {
+                    showToast(error.localizedDescription)
+                }
+            case .failure(let err):
+                showToast("选择 LUT 失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Top Toolbar
+
+    private var topToolbar: some View {
+        HStack(spacing: 10) {
+            Button { onClose() } label: {
+                Image(systemName: "xmark")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(Circle())
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(source.displayTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let badge = metadata?.badgeText {
+                        Text(badge)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(metadata?.isLibRaw14Bit == true ? Color.orange : Color.cyan)
+                            .clipShape(Capsule())
+                    }
+                }
+                if let exif = metadata?.exifSummary, !exif.isEmpty {
+                    Text(exif)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+            }
+
+            Spacer()
+
+            Menu {
+                Button {
+                    showHistogram.toggle()
+                } label: {
+                    Label(showHistogram ? "隐藏直方图" : "显示直方图", systemImage: "chart.bar.xaxis")
+                }
+                Button {
+                    RAWGradingClipboard.shared.savedAdjustments = adjustments
+                    RAWGradingClipboard.shared.savedLUT = activeLUT
+                    showToast("已复制当前调色参数")
+                } label: {
+                    Label("复制调色参数", systemImage: "doc.on.doc")
+                }
+                if let copied = RAWGradingClipboard.shared.savedAdjustments {
+                    Button {
+                        adjustments = copied
+                        activeLUT = RAWGradingClipboard.shared.savedLUT
+                        showToast("已粘贴调色参数")
+                    } label: {
+                        Label("粘贴调色参数", systemImage: "doc.on.clipboard")
+                    }
+                }
+                Divider()
+                Button(role: .destructive) {
+                    adjustments = .neutral
+                    activePreset = .original
+                    activeLUT = nil
+                    showToast("已重置全部参数")
+                } label: {
+                    Label("重置为原片", systemImage: "arrow.counterclockwise")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+
+            Button {
+                Task { await exportToPhotos() }
+            } label: {
+                if isExporting {
+                    ProgressView()
+                        .tint(.white)
+                        .frame(width: 68, height: 32)
+                } else {
+                    Text("保存成片")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.blue)
+                        .clipShape(Capsule())
+                }
+            }
+            .disabled(previewImage == nil || isExporting)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(white: 0.08))
+    }
+
+    // MARK: - Bottom Grading Deck
+
+    private var gradingDeck: some View {
+        VStack(spacing: 10) {
+            // Mode Picker
+            Picker("调色面板", selection: $selectedTab) {
+                ForEach(EditorTab.allCases, id: \.self) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 14)
+
+            Group {
+                switch selectedTab {
+                case .presets:
+                    presetsPanel
+                case .light:
+                    lightPanel
+                case .color:
+                    colorPanel
+                case .detail:
+                    detailPanel
+                }
+            }
+            .frame(height: 204)
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 14)
+        .background(Color(white: 0.09))
+    }
+
+    private var presetsPanel: some View {
+        VStack(spacing: 12) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(RAWColorPreset.allCases) { preset in
+                        let selected = activePreset == preset
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            activePreset = preset
+                            let keepLUT = adjustments.lutIntensity
+                            let keepLumNR = adjustments.luminanceNR
+                            let keepDetail = adjustments.noiseDetail
+                            let keepColorNR = adjustments.colorNR
+                            var next = preset.adjustments
+                            if preset != .original {
+                                next.lutIntensity = keepLUT
+                                next.luminanceNR = keepLumNR
+                                next.noiseDetail = keepDetail
+                                next.colorNR = keepColorNR
+                            }
+                            adjustments = next
+                        } label: {
+                            Text(preset.rawValue)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .black : .white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(selected ? Color.orange : Color.white.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+
+            Divider().background(Color.white.opacity(0.12))
+
+            // 3D .cube LUT row
+            VStack(spacing: 8) {
+                HStack {
+                    Label(activeLUT?.name ?? "自定义 3D LUT (.cube)", systemImage: "cube.transparent")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .lineLimit(1)
+                    Spacer()
+                    if activeLUT != nil {
+                        Button("清除") {
+                            activeLUT = nil
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    }
+                    Button("导入 .cube") {
+                        showLUTImporter = true
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+
+                if activeLUT != nil {
+                    gradingSlider(
+                        title: "LUT 强度",
+                        value: $adjustments.lutIntensity,
+                        range: 0...1,
+                        display: "\(Int(adjustments.lutIntensity * 100))%"
+                    )
+                } else {
+                    Text("支持从「文件」App 导入任意索尼 / 电影级 3D .cube LUT，并在 14-bit RAW 线性空间实时套用。")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.55))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var lightPanel: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 10) {
+                gradingSlider(
+                    title: "曝光 (EV)",
+                    value: $adjustments.exposure,
+                    range: -3.0...3.0,
+                    display: String(format: "%+.2f", adjustments.exposure)
+                )
+                gradingSlider(
+                    title: "高光恢复",
+                    value: $adjustments.highlights,
+                    range: -1.0...1.0,
+                    display: String(format: "%+.0f", adjustments.highlights * 100)
+                )
+                gradingSlider(
+                    title: "阴影提亮",
+                    value: $adjustments.shadows,
+                    range: -1.0...1.0,
+                    display: String(format: "%+.0f", adjustments.shadows * 100)
+                )
+                gradingSlider(
+                    title: "对比度",
+                    value: $adjustments.contrast,
+                    range: 0.5...1.5,
+                    display: String(format: "%+.0f", (adjustments.contrast - 1.0) * 100)
+                )
+                gradingSlider(
+                    title: "胶片褪色",
+                    value: $adjustments.fade,
+                    range: 0.0...0.30,
+                    display: "\(Int(adjustments.fade * 100))"
+                )
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    private var colorPanel: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 10) {
+                gradingSlider(
+                    title: "色温 (冷↔暖)",
+                    value: $adjustments.temperature,
+                    range: -100...100,
+                    display: String(format: "%+.0f", adjustments.temperature)
+                )
+                gradingSlider(
+                    title: "色调 (绿↔品红)",
+                    value: $adjustments.tint,
+                    range: -100...100,
+                    display: String(format: "%+.0f", adjustments.tint)
+                )
+                gradingSlider(
+                    title: "自然饱和度",
+                    value: $adjustments.vibrance,
+                    range: -1.0...1.0,
+                    display: String(format: "%+.0f", adjustments.vibrance * 100)
+                )
+                gradingSlider(
+                    title: "饱和度",
+                    value: $adjustments.saturation,
+                    range: 0.0...2.0,
+                    display: String(format: "%+.0f", (adjustments.saturation - 1.0) * 100)
+                )
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    private var detailPanel: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 10) {
+                gradingSlider(
+                    title: "明度降噪 (Luminance)",
+                    value: $adjustments.luminanceNR,
+                    range: 0.0...1.0,
+                    display: "\(Int(adjustments.luminanceNR * 100))"
+                )
+                gradingSlider(
+                    title: "细节保留 (Detail)",
+                    value: $adjustments.noiseDetail,
+                    range: 0.0...1.0,
+                    display: "\(Int(adjustments.noiseDetail * 100))"
+                )
+                gradingSlider(
+                    title: "减少杂色 / 彩噪 (Color)",
+                    value: $adjustments.colorNR,
+                    range: 0.0...1.0,
+                    display: "\(Int(adjustments.colorNR * 100))"
+                )
+                Divider().background(Color.white.opacity(0.12)).padding(.horizontal, 14)
+                gradingSlider(
+                    title: "锐化",
+                    value: $adjustments.sharpness,
+                    range: 0.0...1.5,
+                    display: "\(Int(adjustments.sharpness * 100))"
+                )
+                gradingSlider(
+                    title: "暗角",
+                    value: $adjustments.vignette,
+                    range: 0.0...1.5,
+                    display: "\(Int(adjustments.vignette * 100))"
+                )
+                Text("夜景高感建议先拉「减少杂色」消除红绿彩噪（不损清晰度），再适度调「明度降噪」。")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.55))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func gradingSlider(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        display: String
+    ) -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.85))
+                Spacer()
+                Text(display)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.orange)
+            }
+            Slider(value: value, in: range)
+                .tint(.orange)
+        }
+        .padding(.horizontal, 14)
+    }
+
+    // MARK: - Loading, Rendering & Exporting
+
+    @MainActor
+    private func loadSource() async {
+        errorMessage = nil
+        loadingStage = "正在准备源文件..."
+        do {
+            let localURL: URL
+            switch source {
+            case .localFile(let url):
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                // Copy into temp cache so LibRaw C FILE* can read even after security scope ends
+                let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("sfc-raw-cache", isDirectory: true)
+                try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                let cached = cacheDir.appendingPathComponent(url.lastPathComponent)
+                if !FileManager.default.fileExists(atPath: cached.path) {
+                    try FileManager.default.copyItem(at: url, to: cached)
+                }
+                localURL = cached
+
+            case .cameraItem(let item, let client):
+                let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("sfc-raw-cache", isDirectory: true)
+                try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                let safeName = "\(item.slot)_\(item.displayFileName)"
+                let cached = cacheDir.appendingPathComponent(safeName)
+                if !FileManager.default.fileExists(atPath: cached.path) {
+                    loadingStage = "正在从相机下载 \(item.displayFileName)（\(item.formattedSize)）..."
+                    _ = try await client.downloadOriginal(item: item, destinationURL: cached)
+                }
+                localURL = cached
+            }
+
+            loadingStage = localURL.pathExtension.lowercased() == "arw"
+                ? "正在用 LibRaw 解码 14-bit RAW..."
+                : "正在加载原图..."
+
+            let loaded = try await engine.load(fileURL: localURL)
+            self.metadata = loaded.metadata
+            self.originalImage = loaded.originalPreview
+            self.previewImage = loaded.originalPreview
+            self.loadingStage = nil
+            scheduleRender()
+        } catch {
+            self.loadingStage = nil
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func scheduleRender() {
+        renderTask?.cancel()
+        let adj = adjustments
+        let lut = activeLUT
+        renderTask = Task {
+            guard !Task.isCancelled else { return }
+            if let result = await engine.renderPreview(adjustments: adj, lut: lut), !Task.isCancelled {
+                self.previewImage = result.previewImage
+                self.histogramBins = result.histogramBins
+            }
+        }
+    }
+
+    @MainActor
+    private func exportToPhotos() async {
+        isExporting = true
+        defer { isExporting = false }
+        showToast("正在渲染全分辨率 Display P3 成片...")
+
+        do {
+            let jpegData = try await engine.exportFullResolutionJPEG(adjustments: adjustments, lut: activeLUT, quality: 0.95)
+            let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard auth == .authorized || auth == .limited else {
+                showToast("未获得「照片」写入权限，请在系统设置中开启")
+                return
+            }
+            let loc = gpsLocation
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .photo, data: jpegData, options: nil)
+                if let loc {
+                    req.location = loc
+                }
+            }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            let mb = String(format: "%.1f MB", Double(jpegData.count) / (1024 * 1024))
+            showToast("已保存全分辨率 Display P3 成片到相册（\(mb)）")
+        } catch {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            showToast("保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private func showToast(_ text: String) {
+        withAnimation { toastText = text }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if toastText == text {
+                withAnimation { toastText = nil }
+            }
+        }
+    }
+}
+
+private struct EditorHistogramView: View {
+    let bins: [Float]
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let step = w / CGFloat(max(bins.count, 1))
+            Path { path in
+                path.move(to: CGPoint(x: 0, y: h))
+                for (i, val) in bins.enumerated() {
+                    let x = CGFloat(i) * step
+                    let y = h - CGFloat(min(max(val, 0), 1)) * h
+                    path.addLine(to: CGPoint(x: x, y: y))
+                }
+                path.addLine(to: CGPoint(x: w, y: h))
+                path.closeSubpath()
+            }
+            .fill(Color.white.opacity(0.8))
+        }
+    }
+}
+#endif

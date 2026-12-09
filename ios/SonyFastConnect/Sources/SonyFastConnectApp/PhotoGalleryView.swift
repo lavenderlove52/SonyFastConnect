@@ -58,6 +58,9 @@ struct PhotoGalleryView: View {
     @AppStorage("sfc.photos.writeGPS") private var writePhoneGPS: Bool = true
     @StateObject private var locationProvider = PhoneLocationProvider()
 
+    // ARW / Photo Color Grading Studio
+    @State private var rawEditorSource: RAWEditorSource?
+
     private let gridColumns = [
         GridItem(.flexible(), spacing: 3),
         GridItem(.flexible(), spacing: 3),
@@ -160,6 +163,16 @@ struct PhotoGalleryView: View {
                                                             selectedKeys.insert(item.uniqueKey)
                                                         } label: {
                                                             Label("多选批量导入", systemImage: "checkmark.circle")
+                                                        }
+                                                        if let activeClient = client {
+                                                            Button {
+                                                                rawEditorSource = .cameraItem(item, activeClient)
+                                                            } label: {
+                                                                Label(
+                                                                    item.fileExtension == "arw" ? "ARW 14-bit 调色" : "照片调色",
+                                                                    systemImage: "slider.horizontal.3"
+                                                                )
+                                                            }
                                                         }
                                                     }
                                             }
@@ -373,11 +386,25 @@ struct PhotoGalleryView: View {
                         onDownload: { item in
                             await downloadAndSaveOriginal(item)
                         },
+                        onOpenColorEditor: { item in
+                            guard let activeClient = client else { return }
+                            pagerSelection = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                rawEditorSource = .cameraItem(item, activeClient)
+                            }
+                        },
                         onClose: {
                             pagerSelection = nil
                         }
                     )
                 }
+            }
+            .fullScreenCover(item: $rawEditorSource) { editorSrc in
+                RAWColorEditorView(
+                    source: editorSrc,
+                    gpsLocation: writePhoneGPS ? locationProvider.latestLocation : nil,
+                    onClose: { rawEditorSource = nil }
+                )
             }
             .onChange(of: client == nil) { _, isDisconnected in
                 if isDisconnected {
@@ -672,9 +699,10 @@ struct PhotoGalleryView: View {
             }
 
             let gpsLocation = writePhoneGPS ? locationProvider.latestLocation : nil
+            let resType: PHAssetResourceType = item.isVideo ? .video : .photo
             try await PHPhotoLibrary.shared().performChanges {
                 let req = PHAssetCreationRequest.forAsset()
-                req.addResource(with: .photo, fileURL: tempURL, options: nil)
+                req.addResource(with: resType, fileURL: tempURL, options: nil)
                 if let gpsLocation {
                     req.location = gpsLocation
                 }
@@ -700,6 +728,7 @@ private struct SwipePhotoViewer: View {
     @ObservedObject var importedStore: ImportedIndexStore
     let onLoadPreview: (CameraMediaItem) async -> Void
     let onDownload: (CameraMediaItem) async -> Void
+    let onOpenColorEditor: (CameraMediaItem) -> Void
     let onClose: () -> Void
 
     init(
@@ -712,6 +741,7 @@ private struct SwipePhotoViewer: View {
         importedStore: ImportedIndexStore,
         onLoadPreview: @escaping (CameraMediaItem) async -> Void,
         onDownload: @escaping (CameraMediaItem) async -> Void,
+        onOpenColorEditor: @escaping (CameraMediaItem) -> Void,
         onClose: @escaping () -> Void
     ) {
         self.items = items
@@ -723,6 +753,7 @@ private struct SwipePhotoViewer: View {
         self.importedStore = importedStore
         self.onLoadPreview = onLoadPreview
         self.onDownload = onDownload
+        self.onOpenColorEditor = onOpenColorEditor
         self.onClose = onClose
     }
 
@@ -799,25 +830,40 @@ private struct SwipePhotoViewer: View {
                                 .foregroundStyle(.white.opacity(0.9))
                                 .multilineTextAlignment(.center)
                         }
-                        Button {
-                            Task { await onDownload(item) }
-                        } label: {
-                            if downloadingItemKey == item.uniqueKey {
-                                ProgressView()
-                                    .tint(.white)
-                                    .frame(maxWidth: .infinity)
-                            } else {
+                        HStack(spacing: 10) {
+                            Button {
+                                onOpenColorEditor(item)
+                            } label: {
                                 Label(
-                                    importedStore.isImported(item)
-                                        ? "再次保存 \(item.fileExtension.uppercased()) 原图"
-                                        : "保存 \(item.fileExtension.uppercased()) 原图到相册",
-                                    systemImage: "square.and.arrow.down"
+                                    item.fileExtension == "arw" ? "ARW 调色" : "调色",
+                                    systemImage: "slider.horizontal.3"
                                 )
                                 .frame(maxWidth: .infinity)
                             }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .disabled(downloadingItemKey != nil)
+
+                            Button {
+                                Task { await onDownload(item) }
+                            } label: {
+                                if downloadingItemKey == item.uniqueKey {
+                                    ProgressView()
+                                        .tint(.white)
+                                        .frame(maxWidth: .infinity)
+                                } else {
+                                    Label(
+                                        importedStore.isImported(item)
+                                            ? "再存 \(item.fileExtension.uppercased())"
+                                            : "保存 \(item.fileExtension.uppercased())",
+                                        systemImage: "square.and.arrow.down"
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(downloadingItemKey != nil)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(downloadingItemKey != nil)
                     }
                     .padding()
                     .background(.black.opacity(0.55))

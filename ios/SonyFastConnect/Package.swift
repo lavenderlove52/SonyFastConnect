@@ -22,6 +22,18 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CLibRaw",
+            path: "Sources/CLibRaw",
+            publicHeadersPath: "include",
+            cxxSettings: [
+                .define("USE_ZLIB"),
+                .headerSearchPath(".")
+            ],
+            linkerSettings: [
+                .linkedLibrary("z")
+            ]
+        ),
+        .target(
             name: "SonyProtocolCore",
             dependencies: [
                 .product(name: "CSSH2", package: "libssh2-spm")
@@ -30,13 +42,14 @@ let package = Package(
         ),
         .target(
             name: "SonyFastConnectApp",
-            dependencies: ["SonyProtocolCore"],
+            dependencies: ["SonyProtocolCore", "CLibRaw"],
             path: "Sources/SonyFastConnectApp"
         ),
         .testTarget(
             name: "SonyProtocolCoreTests",
-            dependencies: ["SonyProtocolCore"],
+            dependencies: ["SonyProtocolCore", "CLibRaw"],
             path: "Tests/SonyProtocolCoreTests"
         )
-    ]
+    ],
+    cxxLanguageStandard: .cxx17
 )

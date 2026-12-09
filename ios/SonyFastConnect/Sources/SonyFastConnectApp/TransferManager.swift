@@ -235,9 +235,10 @@ final class BatchTransferManager: ObservableObject {
                 do {
                     _ = try await client.downloadOriginal(item: item, destinationURL: tempURL)
                     let gpsLoc = gpsLocationProvider()
+                    let resType: PHAssetResourceType = item.isVideo ? .video : .photo
                     try await PHPhotoLibrary.shared().performChanges {
                         let req = PHAssetCreationRequest.forAsset()
-                        req.addResource(with: .photo, fileURL: tempURL, options: nil)
+                        req.addResource(with: resType, fileURL: tempURL, options: nil)
                         if let gpsLoc {
                             req.location = gpsLoc
                         }

@@ -28,8 +28,10 @@
 	<string>SonyFastConnect can optionally tag downloaded camera photos with your iPhone's GPS location when saving to Photos.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>SonyFastConnect needs local network access to communicate with your Sony camera over Wi-Fi (SSH and PTP/IP).</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>SonyFastConnect needs access to your Photos library to open saved Sony ARW RAW and JPEG photos for 14-bit color grading.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>SonyFastConnect needs permission to save downloaded JPEG originals to your Photos library.</string>
+	<string>SonyFastConnect needs permission to save downloaded and graded photos to your Photos library.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

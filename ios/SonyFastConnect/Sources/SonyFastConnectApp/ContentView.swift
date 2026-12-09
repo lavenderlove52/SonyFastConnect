@@ -44,10 +44,7 @@ public struct ContentView: View {
 
     public init(
         clientFactory: @escaping @Sendable (CameraConnectionConfig) -> any SonyCameraClient = { _ in
-            PTPIPSonyCameraClient(
-                tunnelProvider: LibSSH2TunnelProvider(),
-                dialer: NWByteStreamDialer()
-            )
+            AutoSonyCameraClient(dialer: NWByteStreamDialer())
         }
     ) {
         self.clientFactory = clientFactory
@@ -88,6 +85,12 @@ public struct ContentView: View {
                 Label("相册", systemImage: "photo.on.rectangle.angled")
             }
             .tag(2)
+
+            RAWStudioTabView()
+                .tabItem {
+                    Label("P图", systemImage: "slider.horizontal.3")
+                }
+                .tag(3)
             #endif
         }
         .overlay(alignment: .top) {
@@ -253,7 +256,7 @@ public struct ContentView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(deviceSummary?.model ?? "Sony A7M5")
+                        Text(deviceSummary?.model ?? "Sony 相机 (A7M5 / α6400)")
                             .font(.title3.weight(.bold))
                         if let fw = deviceSummary?.firmwareVersion {
                             Text("v\(fw)")
@@ -283,8 +286,6 @@ public struct ContentView: View {
                 Button {
                     if isBusy {
                         cancelConnecting()
-                    } else if !hasCredentials {
-                        showSettingsSheet = true
                     } else {
                         connectTask = Task { await smartConnect() }
                     }
@@ -296,7 +297,7 @@ public struct ContentView: View {
                                 .fontWeight(.semibold)
                         } else {
                             Image(systemName: activeClient == nil ? "bolt.horizontal.fill" : "arrow.triangle.2.circlepath")
-                            Text(!hasCredentials ? "首次配置相机凭证" : (activeClient == nil ? "一键连接相机" : "重新连接"))
+                            Text(activeClient == nil ? "一键连接相机" : "重新连接")
                                 .fontWeight(.semibold)
                         }
                     }
@@ -516,29 +517,37 @@ public struct ContentView: View {
         if targetIP.isEmpty { targetIP = "192.168.122.1" }
 
         statusText = "正在检测相机 \(targetIP)..."
-        let directReachable = await CameraDiscovery.isPort22Reachable(ip: targetIP, timeoutMS: 1200)
+        var detectedProto = await CameraDiscovery.detectProtocol(ip: targetIP, timeoutMS: 1200)
         guard !Task.isCancelled else { return }
 
-        if !directReachable {
+        if detectedProto == .unknown {
             statusText = "未找到上次地址，正在自动扫描直连与局域网..."
             let found = await CameraDiscovery.discoverCameras(timeoutMS: 350)
             guard !Task.isCancelled else { return }
             if let first = found.first {
                 targetIP = first.ip
                 host = first.ip
-                statusText = "发现相机 \(first.ip)（\(first.modeLabel)），正在建立加密连接..."
+                detectedProto = first.detectedProtocol
+                statusText = "发现相机 \(first.ip)（\(first.detectedProtocol)），正在连接..."
             } else {
                 statusText = "未发现开启遥控拍摄的相机"
                 errorHint = ConnectionErrorHint(
-                    title: "局域网内未发现 A7M5",
-                    checklist: "请确认：\n1. A7M5 已开机且「遥控拍摄」为开启状态\n2. 手机与相机在同一 Wi-Fi（或已连相机 DIRECT-... 热点）\n3. iOS「设置 → 隐私与安全性 → 本地网络」已允许本 App",
+                    title: "未发现 Sony 相机",
+                    checklist: "请确认：\n1. A7M5：已开机且「遥控拍摄」开启\n2. α6400：已开启「使用智能手机控制」并连接相机 DIRECT-... Wi-Fi\n3. iOS「设置 → 隐私与安全性 → 本地网络」已允许本 App",
                     suggestWiFiSettings: true,
                     suggestEditCredentials: false
                 )
                 return
             }
         } else {
-            statusText = "正在连接 \(targetIP)..."
+            statusText = "发现 \(detectedProto)（\(targetIP)），正在连接..."
+        }
+
+        // A7M5 (SSH + PTP/IP) requires SSH credentials; α6400 (ScalarWebAPI) connects passwordlessly.
+        if detectedProto == .sshPTPIP && !hasCredentials {
+            statusText = "检测到 A7M5，请先填写访问验证信息"
+            showSettingsSheet = true
+            return
         }
 
         let config = CameraConnectionConfig(
@@ -671,6 +680,10 @@ extension CameraMediaItem {
 
     var isJPEG: Bool {
         fileExtension == "jpg" || fileExtension == "jpeg"
+    }
+
+    var isVideo: Bool {
+        fileExtension == "mp4" || fileExtension == "mov" || fileExtension == "m4v"
     }
 
     var formattedSize: String {

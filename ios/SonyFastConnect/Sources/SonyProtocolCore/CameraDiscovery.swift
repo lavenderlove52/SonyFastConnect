@@ -1,16 +1,42 @@
 import Foundation
 import Darwin
 
+public enum DetectedCameraProtocol: Sendable, Equatable, CustomStringConvertible {
+    /// Sony A7M5 / Creators' App generation (SSH port 22 -> PTP/IP 15740 & LiveView 60152)
+    case sshPTPIP
+    /// Sony α6400 / Imaging Edge Mobile generation (ScalarWebAPI HTTP JSON-RPC 8080/10000 & UPnP 64321/61000)
+    case scalarWebAPI
+    /// Direct plaintext PTP/IP (TCP port 15740 without SSH)
+    case directPTPIP
+    case unknown
+
+    public var description: String {
+        switch self {
+        case .sshPTPIP:     return "SSH + PTP/IP (A7M5)"
+        case .scalarWebAPI: return "ScalarWebAPI (α6400)"
+        case .directPTPIP:  return "Direct PTP/IP"
+        case .unknown:      return "Unknown"
+        }
+    }
+}
+
 public struct DiscoveredCamera: Sendable, Identifiable, Equatable {
     public var id: String { ip }
     public let ip: String
     public let modeLabel: String
     public let sshBanner: String
+    public let detectedProtocol: DetectedCameraProtocol
 
-    public init(ip: String, modeLabel: String, sshBanner: String) {
+    public init(
+        ip: String,
+        modeLabel: String,
+        sshBanner: String,
+        detectedProtocol: DetectedCameraProtocol = .sshPTPIP
+    ) {
         self.ip = ip
         self.modeLabel = modeLabel
         self.sshBanner = sshBanner
+        self.detectedProtocol = detectedProtocol
     }
 }
 
@@ -64,6 +90,28 @@ public enum CameraDiscovery {
         }.value
     }
 
+    /// Probes a specific camera IP to determine whether it speaks A7M5 SSH+PTP/IP,
+    /// α6400 ScalarWebAPI/UPnP, or direct plaintext PTP/IP.
+    public static func detectProtocol(ip: String, timeoutMS: Int32 = 1200) async -> DetectedCameraProtocol {
+        await Task.detached(priority: .userInitiated) {
+            // 1. Check SSH port 22 (A7M5 / Creators' App)
+            if probeTCPPort(ip: ip, port: 22, timeoutMS: timeoutMS) {
+                return .sshPTPIP
+            }
+            // 2. Check Sony α6400 / Imaging Edge Mobile UPnP & ScalarWebAPI ports
+            for port: UInt16 in [64321, 8080, 10000, 61000] {
+                if probeTCPPort(ip: ip, port: port, timeoutMS: min(timeoutMS, 500)) {
+                    return .scalarWebAPI
+                }
+            }
+            // 3. Check direct plaintext PTP/IP port 15740
+            if probeTCPPort(ip: ip, port: 15740, timeoutMS: min(timeoutMS, 500)) {
+                return .directPTPIP
+            }
+            return .unknown
+        }.value
+    }
+
     public static func discoverCameras(timeoutMS: Int32 = 350) async -> [DiscoveredCamera] {
         let candidates = buildCandidateTargets()
         guard !candidates.isEmpty else { return [] }
@@ -76,7 +124,7 @@ public enum CameraDiscovery {
             for _ in 0..<maxConcurrency {
                 guard let next = iterator.next() else { break }
                 group.addTask {
-                    probeSSHHost(ip: next.ip, modeLabel: next.modeLabel, timeoutMS: timeoutMS)
+                    probeAnyCameraHost(ip: next.ip, modeLabel: next.modeLabel, timeoutMS: timeoutMS)
                 }
             }
 
@@ -86,15 +134,15 @@ public enum CameraDiscovery {
                 }
                 if let next = iterator.next() {
                     group.addTask {
-                        probeSSHHost(ip: next.ip, modeLabel: next.modeLabel, timeoutMS: timeoutMS)
+                        probeAnyCameraHost(ip: next.ip, modeLabel: next.modeLabel, timeoutMS: timeoutMS)
                     }
                 }
             }
 
-            // Prefer Sony/Ubuntu OpenSSH banners and Wi-Fi Direct / Hotspot first
+            // Prefer Sony/Ubuntu OpenSSH banners, ScalarWebAPI cameras, and Wi-Fi Direct first
             results.sort { a, b in
-                let aPriority = a.sshBanner.contains("OpenSSH_8.2") ? 0 : 1
-                let bPriority = b.sshBanner.contains("OpenSSH_8.2") ? 0 : 1
+                let aPriority = (a.sshBanner.contains("OpenSSH_8.2") || a.detectedProtocol == .scalarWebAPI) ? 0 : 1
+                let bPriority = (b.sshBanner.contains("OpenSSH_8.2") || b.detectedProtocol == .scalarWebAPI) ? 0 : 1
                 if aPriority != bPriority { return aPriority < bPriority }
                 return a.ip < b.ip
             }
@@ -178,6 +226,76 @@ public enum CameraDiscovery {
             }
         }
         return targets
+    }
+
+    private static func probeAnyCameraHost(ip: String, modeLabel: String, timeoutMS: Int32) -> DiscoveredCamera? {
+        if let sshCam = probeSSHHost(ip: ip, modeLabel: modeLabel, timeoutMS: timeoutMS) {
+            return sshCam
+        }
+        // On Sony Wi-Fi Direct (192.168.122.1), also check ScalarWebAPI ports 8080/10000/64321 (α6400)
+        if ip == "192.168.122.1" {
+            for port: UInt16 in [64321, 8080, 10000, 61000] {
+                if probeTCPPort(ip: ip, port: port, timeoutMS: timeoutMS) {
+                    return DiscoveredCamera(
+                        ip: ip,
+                        modeLabel: modeLabel,
+                        sshBanner: "Sony ScalarWebAPI (Port \(port))",
+                        detectedProtocol: .scalarWebAPI
+                    )
+                }
+            }
+        } else {
+            // On LAN/Hotspot, probe Sony-specific UPnP port 64321 and PTP/IP port 15740 (avoid generic 8080 routers)
+            if probeTCPPort(ip: ip, port: 64321, timeoutMS: min(timeoutMS, 250)) {
+                return DiscoveredCamera(
+                    ip: ip,
+                    modeLabel: modeLabel,
+                    sshBanner: "Sony UPnP / ScalarWebAPI (Port 64321)",
+                    detectedProtocol: .scalarWebAPI
+                )
+            }
+        }
+        if probeTCPPort(ip: ip, port: 15740, timeoutMS: min(timeoutMS, 250)) {
+            return DiscoveredCamera(
+                ip: ip,
+                modeLabel: modeLabel,
+                sshBanner: "Sony Direct PTP/IP (Port 15740)",
+                detectedProtocol: .directPTPIP
+            )
+        }
+        return nil
+    }
+
+    private static func probeTCPPort(ip: String, port: UInt16, timeoutMS: Int32) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr(ip)
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard Darwin.poll(&pfd, 1, timeoutMS) > 0 else { return false }
+        var soErr: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
+        return soErr == 0
     }
 
     private static func probeSSHHost(ip: String, modeLabel: String, timeoutMS: Int32) -> DiscoveredCamera? {
