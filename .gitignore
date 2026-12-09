@@ -18,3 +18,11 @@ tools/a7m5-probe/a7m5-probe
 # Local dependency/build caches
 .cache/
 coverage.out
+
+# SwiftPM & Xcode build/user state
+.build/
+.swiftpm/
+xcuserdata/
+DerivedData/
+*.xcscmblueprint
+*.xccheckout

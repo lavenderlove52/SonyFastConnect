@@ -77,14 +77,62 @@ public struct CameraMediaItem: Sendable, Identifiable, Equatable {
 /// Abstraction for the mandatory SSH direct-tcpip tunnel on A7M5.
 public protocol SSHTunnelProviding: Sendable {
     func openForwardChannel(config: CameraConnectionConfig) async throws -> UInt16
+    /// Opens an additional local loopback listener forwarded over the existing SSH session
+    /// (for example, `localhost:60152` for A7M5 LiveView HTTP streaming).
+    func openAdditionalForward(remoteHost: String, remotePort: UInt16) async throws -> UInt16
     func close() async
 }
 
-/// High-level protocol contract for Step 2 iOS verification.
+public extension SSHTunnelProviding {
+    func openAdditionalForward(remoteHost: String, remotePort: UInt16) async throws -> UInt16 {
+        remotePort
+    }
+}
+
+/// Result of camera autofocus indication (Sony prop 0xD213).
+public enum AutofocusResult: Sendable, Equatable {
+    case focused
+    case failed
+    case tracking
+    case unknown(Int64)
+
+    public var isFocused: Bool {
+        self == .focused || self == .tracking
+    }
+
+    public var localizedLabel: String {
+        switch self {
+        case .focused:      return "已合焦 (AF 确认)"
+        case .tracking:     return "已锁定跟踪"
+        case .failed:       return "未合焦 / 对焦失败"
+        case .unknown:      return "对焦状态未知"
+        }
+    }
+}
+
+/// High-level protocol contract for Step 2/3 iOS camera control & transfer.
 public protocol SonyCameraClient: Sendable {
     func connect(config: CameraConnectionConfig) async throws -> CameraDeviceSummary
-    func listContents() async throws -> [CameraMediaItem]
+    func listContents(slot: UInt32?) async throws -> [CameraMediaItem]
     func downloadJPEG(item: CameraMediaItem, destinationURL: URL) async throws -> String
+    func downloadOriginal(item: CameraMediaItem, destinationURL: URL) async throws -> String
+    func fetchThumbnail(item: CameraMediaItem) async throws -> Data
+    func fetchScreennail(item: CameraMediaItem) async throws -> Data
+    func fetchProperties() async throws -> [UInt16: SonyDeviceProperty]
+    func setProperty(code: UInt16, dataType: UInt16, value: Int64) async throws
+    func openLiveViewStream() async throws -> SonyLiveViewStream
     func triggerSingleShutter() async throws
+    func triggerAutofocus() async throws -> AutofocusResult
+    func touchFocus(normalizedX: Double, normalizedY: Double) async throws -> AutofocusResult
+    func adjustManualFocus(steps: Int16) async throws
+    func toggleMovieRecording() async throws
+    /// Cheap local check (no network I/O) of whether the PTP/IP session is still believed alive.
+    func isSessionAlive() async -> Bool
     func disconnect() async
+}
+
+public extension SonyCameraClient {
+    func listContents() async throws -> [CameraMediaItem] {
+        try await listContents(slot: nil)
+    }
 }

@@ -1,7 +1,7 @@
 # A7M5 协议证据矩阵
 
-> 更新日期：2026-12-07
-> 状态：Step 1 首轮真机验证（A7M5 固件 2.00，Wi-Fi 接入点 + 遥控拍摄 + SSH 隧道）已完成 NET-01 / PROTO-01 / LIST-01 / JPEG-01 / CAP-01 / LIVE-01；仅剩 IOS-01 真机验证
+> 更新日期：2026-12-08
+> 状态：Step 1 真机验证（A7M5 固件 2.00，Wi-Fi 接入点 + 遥控拍摄 + SSH 隧道）已全部完成：NET-01 / PROTO-01 / LIST-01 / JPEG-01 / CAP-01 / LIVE-01 / IOS-01（iPhone 14 Pro Max + iOS 18.7.7 内置 libssh2 隧道实测读取 `ILCE-7M5` / `2.00`）全部 PASS
 > 用途：区分官方资料、其他机型实测、静态分析和待验证假设
 
 ## 1. 结论使用规则
@@ -77,7 +77,7 @@ APK 可以提示协议可能存在，不能证明其品牌归属、许可证、A
 | `GetDeviceInfo` 读取型号/固件 | A7M5 2.00 实测返回 `ILCE-7M5` / `2.00` | A7M5 真机实测 | 已验证 | 完成 |
 | Sony `0x9201` SDIO Connect | A7M5 2.00 实测成功（`protocol_version: 300`） | A7M5 真机实测 | 已验证 | 完成 |
 | Sony `0x9202` 扩展能力表 | A7M5 2.00 实测返回完整属性与控制码 | A7M5 真机实测 | 已验证 | 完成 |
-| Access Authentication / SSH `22` | A7M5 2.00 遥控拍摄强制开启且不可关闭；`localhost:15740` 可转发，`127.0.0.1:15740` 被拒 | A7M5 真机实测 | 已验证（强制必需） | iOS/探针内置 SSH 客户端 |
+| Access Authentication / SSH `22` | A7M5 2.00 遥控拍摄强制开启且不可关闭；`localhost:15740` 可转发，`127.0.0.1:15740` 被拒；仅支持 `aes128-ctr` + `hmac-sha2-256` 与 `keyboard-interactive` 认证（拒绝普通 `password`） | A7M5 真机实测 | 已验证（iOS 内置 `libssh2` 已跑通） | 完成 |
 | 标准 PTP Storage/Object 读取 | A7M5 2.00 声明 `standard_storage_read: true` | A7M5 真机实测 | 声明支持（已用 `0x923C` 列表） | 按需验证 |
 | `0x923B` 日期列表 | A7M5 2.00 `list` 实测通过 | A7M5 真机实测 | 已验证 | 完成 |
 | `0x923C` 内容列表 | A7M5 2.00 `list` 实测读取 Slot 2 内容 | A7M5 真机实测 | 已验证 | 完成 |
@@ -110,7 +110,7 @@ APK 可以提示协议可能存在，不能证明其品牌归属、许可证、A
 |---|---|---|---|---|
 | 第三方 App 读取/显示相机 SSID | iOS 平台限制；需要使用系统允许的接口 | 官方平台约束 | 待实现验证 | IOS-01 |
 | 自动加入相机 Wi-Fi | 需要 Hotspot Configuration entitlement 和用户确认 | 官方平台约束 | 未验证 | IOS-01 |
-| 本地网络访问权限 | iOS 本地网络隐私要求 | 官方平台约束 | 未验证 | IOS-01 |
+| 本地网络访问权限 | iOS 18.7.7 真机实测：配置 `NSLocalNetworkUsageDescription` 授权后，内置 `libssh2` 隧道 + PTP/IP 读取 `ILCE-7M5` / `2.00` 通过 | A7M5 + iPhone 真机实测 | 已验证（IOS-01 PASS） | STEP 2 |
 | iOS 普通 App 通用 Wi-Fi 扫描 | 不提供通用扫描接口 | 官方平台约束 | 不承诺 | IOS-01 |
 | 后台持续 PTP/IP Socket | 非 Background URLSession，不能保证持续 | 官方平台约束 | 不承诺 | IOS-01 |
 | PhotoKit 原文件导入 | iOS 系统能力存在 | 官方平台约束 | 未验证 | STEP 2 |
