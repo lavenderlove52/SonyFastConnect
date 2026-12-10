@@ -182,7 +182,7 @@ struct VideoFramePickerView: View {
             Slider(
                 value: Binding(
                     get: { cursorSeconds },
-                    set: { seek(to: $0) }
+                    set: { seek(to: $0, tolerance: CMTime(seconds: 0.15, preferredTimescale: 600)) }
                 ),
                 in: 0...max(0.1, totalDuration)
             )
@@ -264,15 +264,15 @@ struct VideoFramePickerView: View {
         seek(to: cursorSeconds + Double(frames) / max(frameRate, 1))
     }
 
-    private func seek(to seconds: Double) {
+    private func seek(to seconds: Double, tolerance: CMTime = .zero) {
         isPlaying = false
         player.pause()
         let clamped = min(max(0, seconds), max(0, totalDuration - 0.01))
         cursorSeconds = clamped
         player.seek(
             to: CMTime(seconds: clamped, preferredTimescale: 600),
-            toleranceBefore: .zero,
-            toleranceAfter: .zero
+            toleranceBefore: tolerance,
+            toleranceAfter: tolerance
         )
     }
 
@@ -310,8 +310,15 @@ struct VideoFramePickerView: View {
         } catch {
             loadError = "无法读取视频：\(error.localizedDescription)"
         }
-        player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+        let item = AVPlayerItem(asset: asset)
+        player.replaceCurrentItem(with: item)
         player.isMuted = true
+        // A seek issued before the item is ready can be dropped.
+        var waited = 0
+        while item.status != .readyToPlay && waited < 40 {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            waited += 1
+        }
         seek(to: min(initialStart, maxStart))
     }
 

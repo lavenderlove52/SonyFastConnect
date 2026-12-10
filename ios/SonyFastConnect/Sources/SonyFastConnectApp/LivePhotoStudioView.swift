@@ -160,6 +160,7 @@ struct LivePhotoStudioView: View {
             previewPlayer?.pause()
             previewPlayer = nil
             previewTask?.cancel()
+            isRenderingPreview = false
             removePreviewMovie()
         }
         .onAppear {
@@ -774,6 +775,8 @@ struct LivePhotoStudioView: View {
     @MainActor
     private func schedulePreview() {
         previewTask?.cancel()
+        // Rebuilding the preview movie mid-export competes with the export decode/render.
+        guard !isExporting else { return }
         guard let req = buildRequest() else {
             previewPlayer?.pause()
             previewPlayer = nil
@@ -829,9 +832,14 @@ struct LivePhotoStudioView: View {
     @MainActor
     private func runExport() async {
         guard let req = buildRequest() else { return }
+        previewTask?.cancel()
+        isRenderingPreview = false
         isExporting = true
         exportProgress = 0.02
-        defer { isExporting = false }
+        defer {
+            isExporting = false
+            schedulePreview()
+        }
 
         do {
             try await exporter.exportAndSave(request: req) { progress, text in

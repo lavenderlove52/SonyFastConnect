@@ -274,6 +274,7 @@ actor LivePhotoExporter {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         defer {
             if writer.status != .completed {
+                writer.cancelWriting()
                 try? FileManager.default.removeItem(at: url)
             }
         }
@@ -298,6 +299,7 @@ actor LivePhotoExporter {
         )
         writer.add(videoInput)
         guard writer.startWriting() else {
+            writer.cancelWriting()
             throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -13, userInfo: [NSLocalizedDescriptionKey: "无法启动预览写入器"])
         }
         writer.startSession(atSourceTime: .zero)
@@ -335,9 +337,13 @@ actor LivePhotoExporter {
             }
             var pixelBuffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
-            guard let pb = pixelBuffer else { continue }
+            guard let pb = pixelBuffer else {
+                throw NSError(domain: "LivePhotoExporter", code: -16, userInfo: [NSLocalizedDescriptionKey: "无法创建预览帧缓冲"])
+            }
             ciContext.render(composed, to: pb, bounds: canvasRect, colorSpace: displayP3)
-            adaptor.append(pb, withPresentationTime: pts)
+            guard adaptor.append(pb, withPresentationTime: pts) else {
+                throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -16, userInfo: [NSLocalizedDescriptionKey: "预览帧写入失败"])
+            }
         }
 
         videoInput.markAsFinished()

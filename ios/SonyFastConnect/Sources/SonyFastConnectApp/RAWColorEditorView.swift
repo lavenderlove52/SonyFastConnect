@@ -64,6 +64,7 @@ struct RAWColorEditorView: View {
     @State private var lastZoomScale: CGFloat = 1
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
+    @State private var compareDelayTask: Task<Void, Never>?
 
     @State private var loadingStage: String? = "正在准备图像..."
     @State private var errorMessage: String?
@@ -313,7 +314,7 @@ struct RAWColorEditorView: View {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 if zoomScale > 1.005 {
-                    isComparingOriginal = false
+                    cancelCompareHold()
                     panOffset = clampedPanOffset(
                         CGSize(
                             width: lastPanOffset.width + value.translation.width,
@@ -323,23 +324,42 @@ struct RAWColorEditorView: View {
                         container: container,
                         scale: zoomScale
                     )
-                } else if !isComparingOriginal {
-                    isComparingOriginal = true
+                } else {
+                    beginCompareAfterHold()
                 }
             }
             .onEnded { _ in
                 if zoomScale > 1.005 {
                     lastPanOffset = panOffset
                 } else {
-                    isComparingOriginal = false
+                    cancelCompareHold()
                 }
             }
+    }
+
+    // A short hold arms the compare view; taps and pinch starts never flash the original.
+    private func beginCompareAfterHold() {
+        guard compareDelayTask == nil, !isComparingOriginal else { return }
+        compareDelayTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            isComparingOriginal = true
+            compareDelayTask = nil
+        }
+    }
+
+    private func cancelCompareHold() {
+        compareDelayTask?.cancel()
+        compareDelayTask = nil
+        if isComparingOriginal {
+            isComparingOriginal = false
+        }
     }
 
     private func zoomGesture(fitted: CGSize, container: CGSize) -> some Gesture {
         MagnifyGesture()
             .onChanged { value in
-                isComparingOriginal = false
+                cancelCompareHold()
                 zoomScale = min(max(lastZoomScale * value.magnification, 1), 6)
             }
             .onEnded { _ in
@@ -752,13 +772,18 @@ private struct EditorHistogramView: View {
             let w = geo.size.width
             let h = geo.size.height
             ZStack {
+                Color.black
                 channelPath(histogram.red, width: w, height: h)
-                    .fill(Color.red.opacity(0.55))
+                    .fill(Color.red.opacity(0.9))
+                    .blendMode(.screen)
                 channelPath(histogram.green, width: w, height: h)
-                    .fill(Color.green.opacity(0.55))
+                    .fill(Color.green.opacity(0.9))
+                    .blendMode(.screen)
                 channelPath(histogram.blue, width: w, height: h)
-                    .fill(Color.blue.opacity(0.55))
+                    .fill(Color.blue.opacity(0.9))
+                    .blendMode(.screen)
             }
+            .compositingGroup()
         }
     }
 

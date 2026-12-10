@@ -245,14 +245,16 @@ actor RAWColorGradingEngine {
         originalPreviewUIImage
     }
 
-    /// Renders interactive preview (~1600px) + 64-bin luminance histogram on GPU.
+    /// Renders interactive preview (~1600px) + 64-bin R/G/B histogram on GPU.
     func renderPreview(adjustments: RAWGradingAdjustments, lut: ParsedCubeLUT?) -> RAWRenderResult? {
         guard let base = previewBaseImage else { return nil }
         let graded = applyColorPipeline(to: base, adjustments: adjustments, lut: lut)
         guard let cg = ciContext.createCGImage(graded, from: graded.extent, format: .RGBA8, colorSpace: displayP3) else {
             return nil
         }
-        let hist = computeRGBHistogram(from: graded)
+        // Histogram the display-referred pixels so the graph matches the rendered image.
+        let displayImage = CIImage(cgImage: cg, options: [.colorSpace: displayP3])
+        let hist = computeRGBHistogram(from: displayImage)
         return RAWRenderResult(previewImage: UIImage(cgImage: cg), histogram: hist)
     }
 
@@ -432,12 +434,17 @@ actor RAWColorGradingEngine {
         // 3b. highlightAmount cannot brighten, so positive highlights lift the upper tones via a curve.
         if a.highlights > 0.005 {
             let lift = CGFloat(a.highlights) * 0.06
+            // Input pixels are linear; express the lift in display gamma so it matches what users see.
+            func liftedY(_ linear: CGFloat, _ amount: CGFloat) -> CGFloat {
+                let display = pow(Double(linear), 1.0 / 2.2) + Double(amount)
+                return CGFloat(min(0.98, pow(max(0, display), 2.2)))
+            }
             let curve = CIFilter.toneCurve()
             curve.inputImage = img
             curve.point0 = CGPoint(x: 0.0, y: 0.0)
             curve.point1 = CGPoint(x: 0.25, y: 0.25)
-            curve.point2 = CGPoint(x: 0.5, y: 0.5 + lift * 0.35)
-            curve.point3 = CGPoint(x: 0.75, y: 0.75 + lift)
+            curve.point2 = CGPoint(x: 0.5, y: liftedY(0.5, lift * 0.35))
+            curve.point3 = CGPoint(x: 0.75, y: liftedY(0.75, lift))
             curve.point4 = CGPoint(x: 1.0, y: 1.0)
             if let out = curve.outputImage { img = out }
         }
@@ -522,13 +529,13 @@ actor RAWColorGradingEngine {
         histFilter.scale = 1.0
         guard let histImg = histFilter.outputImage else { return .empty }
 
-        var raw = [UInt8](repeating: 0, count: bins * 4)
+        var raw = [Float](repeating: 0, count: bins * 4)
         ciContext.render(
             histImg,
             toBitmap: &raw,
-            rowBytes: bins * 4,
+            rowBytes: bins * 4 * MemoryLayout<Float>.size,
             bounds: CGRect(x: 0, y: 0, width: bins, height: 1),
-            format: .RGBA8,
+            format: .RGBAf,
             colorSpace: nil
         )
 
@@ -537,9 +544,9 @@ actor RAWColorGradingEngine {
         var blue = [Float](repeating: 0, count: bins)
         var maxVal: Float = 1
         for i in 0..<bins {
-            let r = Float(raw[i * 4])
-            let g = Float(raw[i * 4 + 1])
-            let b = Float(raw[i * 4 + 2])
+            let r = raw[i * 4]
+            let g = raw[i * 4 + 1]
+            let b = raw[i * 4 + 2]
             red[i] = r
             green[i] = g
             blue[i] = b
