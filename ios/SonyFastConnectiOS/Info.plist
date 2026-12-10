@@ -29,7 +29,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>SonyFastConnect needs local network access to communicate with your Sony camera over Wi-Fi (SSH and PTP/IP).</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>SonyFastConnect needs access to your Photos library to open saved Sony ARW RAW and JPEG photos for 14-bit color grading.</string>
+	<string>SonyFastConnect needs access to your Photos library to check which camera files were already imported (for example by Sony's Creators' App) so they are not saved twice, and to open saved Sony ARW RAW and JPEG photos for 14-bit color grading.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>SonyFastConnect needs permission to save downloaded and graded photos to your Photos library.</string>
 	<key>UIApplicationSceneManifest</key>
