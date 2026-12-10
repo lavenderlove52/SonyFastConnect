@@ -92,14 +92,13 @@ struct LivePhotoStudioView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-
             VStack(spacing: 0) {
                 topBar
                 previewCanvas
                 bottomDeck
             }
         }
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onChange(of: pickerItem) { _, newItem in
             guard let newItem else { return }

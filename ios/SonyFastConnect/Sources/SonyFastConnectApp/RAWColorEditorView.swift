@@ -69,8 +69,6 @@ struct RAWColorEditorView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-
             VStack(spacing: 0) {
                 topToolbar
 
@@ -171,6 +169,7 @@ struct RAWColorEditorView: View {
                 }
             }
         }
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .task {
             await loadSource()
