@@ -224,12 +224,14 @@ actor RAWColorGradingEngine {
             }
             let working = downscaleForPreview(fullCI, maxSide: 1600)
             self.previewBaseImage = working
+            let photoMeta = imageMetadata(fileURL: fileURL)
+            let sizeText = "\(Int(fullCI.extent.width))×\(Int(fullCI.extent.height))"
             let meta = RAWPhotoMetadata(
                 badgeText: ext.uppercased(),
-                cameraModel: "",
+                cameraModel: photoMeta.model,
                 lensModel: "",
                 fullDimensions: fullCI.extent.size,
-                exifSummary: "\(Int(fullCI.extent.width))×\(Int(fullCI.extent.height))",
+                exifSummary: [sizeText, photoMeta.summary].filter { !$0.isEmpty }.joined(separator: "  "),
                 isLibRaw14Bit: false
             )
             guard let cg = ciContext.createCGImage(working, from: working.extent, format: .RGBA8, colorSpace: displayP3) else {
@@ -243,6 +245,39 @@ actor RAWColorGradingEngine {
 
     func getOriginalPreview() -> UIImage? {
         originalPreviewUIImage
+    }
+
+    /// Reads camera model and shooting parameters from JPEG/HEIF files.
+    private func imageMetadata(fileURL: URL) -> (model: String, summary: String) {
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return ("", "")
+        }
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any]
+
+        let model = (tiff?[kCGImagePropertyTIFFModel] as? String) ?? ""
+        var parts: [String] = []
+
+        if let focal = exif?[kCGImagePropertyExifFocalLength] as? Double, focal > 0 {
+            parts.append(String(format: "%.0fmm", focal))
+        }
+        if let fNumber = exif?[kCGImagePropertyExifFNumber] as? Double, fNumber > 0 {
+            parts.append(String(format: "f/%.1f", fNumber))
+        }
+        if let exposure = exif?[kCGImagePropertyExifExposureTime] as? Double, exposure > 0 {
+            if exposure < 1.0 {
+                parts.append("1/\(Int((1.0 / exposure).rounded()))s")
+            } else {
+                parts.append(String(format: "%.1fs", exposure))
+            }
+        }
+        if let isoValues = exif?[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber],
+           let iso = isoValues.first?.intValue, iso > 0 {
+            parts.append("ISO \(iso)")
+        }
+
+        return (model, parts.joined(separator: "  "))
     }
 
     /// Renders interactive preview (~1600px) + 64-bin R/G/B histogram on GPU.
