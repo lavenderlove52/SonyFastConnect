@@ -405,6 +405,8 @@ struct PhotoGalleryView: View {
                     gpsLocation: writePhoneGPS ? locationProvider.latestLocation : nil,
                     onClose: { rawEditorSource = nil }
                 )
+                .presentationBackground(Color.black)
+                .preferredColorScheme(.dark)
             }
             .onChange(of: client == nil) { _, isDisconnected in
                 if isDisconnected {

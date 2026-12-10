@@ -77,9 +77,13 @@ struct RAWStudioTabView: View {
                     gpsLocation: writePhoneGPS ? locationProvider.latestLocation : nil,
                     onClose: { activeEditorSource = nil }
                 )
+                .presentationBackground(Color.black)
+                .preferredColorScheme(.dark)
             }
             .fullScreenCover(isPresented: $showLivePhotoStudio) {
                 LivePhotoStudioView(onClose: { showLivePhotoStudio = false })
+                    .presentationBackground(Color.black)
+                    .preferredColorScheme(.dark)
             }
             .fileImporter(
                 isPresented: $showFilesImporter,
@@ -95,6 +99,28 @@ struct RAWStudioTabView: View {
                 if case .success(let urls) = result, let url = urls.first {
                     activeEditorSource = .localFile(url)
                 }
+            }
+        }
+        .overlay {
+            if isExtractingPhoto {
+                extractionLoadingOverlay
+            }
+        }
+    }
+
+    // Keeps the frame black from PhotosPicker dismissal until the dark editor cover takes over.
+    private var extractionLoadingOverlay: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.white)
+                Text(statusBanner ?? "正在读取原始文件...")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
             }
         }
     }
