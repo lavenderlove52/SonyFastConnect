@@ -116,6 +116,9 @@ public protocol SonyCameraClient: Sendable {
     func listContents(slot: UInt32?) async throws -> [CameraMediaItem]
     func downloadJPEG(item: CameraMediaItem, destinationURL: URL) async throws -> String
     func downloadOriginal(item: CameraMediaItem, destinationURL: URL) async throws -> String
+    /// Resumable download. Backends without offset reads may ignore `resumeFromByteOffset`
+    /// and fall back to a full transfer.
+    func downloadOriginal(item: CameraMediaItem, destinationURL: URL, resumeFromByteOffset: UInt64) async throws -> String
     func fetchThumbnail(item: CameraMediaItem) async throws -> Data
     func fetchScreennail(item: CameraMediaItem) async throws -> Data
     func fetchProperties() async throws -> [UInt16: SonyDeviceProperty]
@@ -134,5 +137,9 @@ public protocol SonyCameraClient: Sendable {
 public extension SonyCameraClient {
     func listContents() async throws -> [CameraMediaItem] {
         try await listContents(slot: nil)
+    }
+
+    func downloadOriginal(item: CameraMediaItem, destinationURL: URL, resumeFromByteOffset: UInt64) async throws -> String {
+        try await downloadOriginal(item: item, destinationURL: destinationURL)
     }
 }

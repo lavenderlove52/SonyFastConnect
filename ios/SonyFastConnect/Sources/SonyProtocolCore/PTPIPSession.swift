@@ -257,28 +257,69 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         return try await downloadFile(item: item, destinationURL: destinationURL, validateJPEGSignature: isJPEG)
     }
 
+    /// Resumable variant: continues from the on-disk size of `destinationURL` when possible and
+    /// keeps the partial file on failure so the caller can retry later.
+    /// SHA-256 is only returned when the transfer starts at byte 0.
+    public func downloadOriginal(
+        item: CameraMediaItem,
+        destinationURL: URL,
+        resumeFromByteOffset: UInt64
+    ) async throws -> String {
+        let lower = item.cameraPath.lowercased()
+        let isJPEG = lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg")
+        return try await downloadFile(
+            item: item,
+            destinationURL: destinationURL,
+            validateJPEGSignature: isJPEG,
+            startOffset: resumeFromByteOffset,
+            keepPartialOnFailure: true
+        )
+    }
+
     private func downloadFile(
         item: CameraMediaItem,
         destinationURL: URL,
-        validateJPEGSignature: Bool
+        validateJPEGSignature: Bool,
+        startOffset: UInt64 = 0,
+        keepPartialOnFailure: Bool = false
     ) async throws -> String {
         guard sessionOpen else { throw PTPIPError.notConnected }
         guard item.sizeBytes > 0 else {
             throw PTPIPError.malformedPayload("Cannot download zero-byte media item")
         }
 
+        // Trust the actual file size over the caller-provided hint.
+        var effectiveStart: UInt64 = 0
+        if startOffset > 0,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: destinationURL.path),
+           let size = attrs[.size] as? UInt64,
+           size <= item.sizeBytes {
+            effectiveStart = size
+        }
+        if effectiveStart >= item.sizeBytes {
+            return "" // Nothing left to transfer.
+        }
+
         let chunkSize: UInt32 = 4 * 1024 * 1024
-        var offset: UInt64 = 0
+        var offset: UInt64 = effectiveStart
+        let isFreshStart = effectiveStart == 0
         var hasher = SHA256()
         var firstTwoBytes = Data()
         var lastTwoBytes = Data()
 
-        FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destinationURL)
+        if isFreshStart {
+            FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
+        }
+        let handle = isFreshStart
+            ? try FileHandle(forWritingTo: destinationURL)
+            : try FileHandle(forUpdating: destinationURL)
+        if !isFreshStart {
+            _ = try handle.seekToEnd()
+        }
         var succeeded = false
         defer {
             try? handle.close()
-            if !succeeded {
+            if !succeeded && !keepPartialOnFailure {
                 try? FileManager.default.removeItem(at: destinationURL)
             }
         }
@@ -307,20 +348,21 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
                 throw PTPIPError.malformedPayload("Empty chunk returned at offset \(offset)")
             }
 
-            if firstTwoBytes.count < 2 {
-                let needed = 2 - firstTwoBytes.count
-                firstTwoBytes.append(chunk.prefix(needed))
-            }
-            if chunk.count >= 2 {
-                lastTwoBytes = chunk.suffix(2)
-            } else {
-                lastTwoBytes.append(chunk)
-                if lastTwoBytes.count > 2 {
-                    lastTwoBytes = lastTwoBytes.suffix(2)
+            if isFreshStart {
+                if firstTwoBytes.count < 2 {
+                    let needed = 2 - firstTwoBytes.count
+                    firstTwoBytes.append(chunk.prefix(needed))
                 }
+                if chunk.count >= 2 {
+                    lastTwoBytes = chunk.suffix(2)
+                } else {
+                    lastTwoBytes.append(chunk)
+                    if lastTwoBytes.count > 2 {
+                        lastTwoBytes = lastTwoBytes.suffix(2)
+                    }
+                }
+                hasher.update(data: chunk)
             }
-
-            hasher.update(data: chunk)
             try handle.write(contentsOf: chunk)
             offset += UInt64(chunk.count)
         }
@@ -328,13 +370,14 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         guard offset == item.sizeBytes else {
             throw PTPIPError.malformedPayload("Downloaded \(offset) bytes, expected \(item.sizeBytes)")
         }
-        if validateJPEGSignature {
+        if validateJPEGSignature && isFreshStart {
             guard firstTwoBytes == Data([0xFF, 0xD8]) && lastTwoBytes == Data([0xFF, 0xD9]) else {
                 throw PTPIPError.malformedPayload("JPEG SOI/EOI signature validation failed")
             }
         }
 
         succeeded = true
+        guard isFreshStart else { return "" }
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
     }

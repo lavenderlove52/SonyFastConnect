@@ -76,6 +76,19 @@ public actor AutoSonyCameraClient: SonyCameraClient {
         return try await backend.downloadOriginal(item: item, destinationURL: destinationURL)
     }
 
+    public func downloadOriginal(
+        item: CameraMediaItem,
+        destinationURL: URL,
+        resumeFromByteOffset: UInt64
+    ) async throws -> String {
+        guard let backend else { throw PTPIPError.notConnected }
+        return try await backend.downloadOriginal(
+            item: item,
+            destinationURL: destinationURL,
+            resumeFromByteOffset: resumeFromByteOffset
+        )
+    }
+
     public func fetchThumbnail(item: CameraMediaItem) async throws -> Data {
         guard let backend else { throw PTPIPError.notConnected }
         return try await backend.fetchThumbnail(item: item)

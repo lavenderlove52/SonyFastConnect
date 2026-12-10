@@ -93,6 +93,7 @@ final class BatchTransferManager: ObservableObject {
     @Published private(set) var statusBanner: String = ""
 
     private var runTask: Task<Void, Never>?
+    private var batchID = UUID()
 
     var completedCount: Int {
         queue.filter {
@@ -126,6 +127,76 @@ final class BatchTransferManager: ObservableObject {
         return (available >= requiredBytes + safetyMargin, available)
     }
 
+    // MARK: - Resumable partial files
+
+    private static var transferCacheDirectory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("SonyFastConnect/TransferCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var mutableDir = dir
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableDir.setResourceValues(values)
+        return dir
+    }
+
+    /// Stable per-media partial path (slot + file ID + name) so a transfer can resume after
+    /// interruption or relaunch. Scalar backends report unstable item ids, so those id fields
+    /// are deliberately left out of the key.
+    private static func partialURL(for item: CameraMediaItem) -> URL {
+        let key = "\(item.slot)-\(item.fileID)-\(item.displayFileName)"
+        var hash: UInt64 = 14695981039346656037
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        let ext = item.fileExtension.isEmpty ? "bin" : item.fileExtension
+        return transferCacheDirectory.appendingPathComponent(String(format: "%016llx", hash) + "." + ext + ".part")
+    }
+
+    private static func partialSize(for url: URL) -> UInt64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? UInt64 else { return 0 }
+        return size
+    }
+
+    private static func pruneStalePartials(olderThan days: Double = 7) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: transferCacheDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-days * 86_400)
+        for url in urls {
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    /// Rejects a partial JPEG whose SOI/EOI markers are missing and deletes it so the next
+    /// attempt starts over instead of importing a corrupt file.
+    private static func validatePartial(_ url: URL, item: CameraMediaItem) throws {
+        let ext = item.fileExtension.lowercased()
+        guard ext == "jpg" || ext == "jpeg" else { return }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            throw NSError(domain: "BatchTransferManager", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法读取已下载文件"])
+        }
+        defer { try? handle.close() }
+        let head = (try? handle.read(upToCount: 2)) ?? Data()
+        let end = (try? handle.seekToEnd()) ?? 0
+        if end >= 2 {
+            try? handle.seek(toOffset: end - 2)
+        }
+        let tail = (try? handle.read(upToCount: 2)) ?? Data()
+        guard head == Data([0xFF, 0xD8]), tail == Data([0xFF, 0xD9]) else {
+            try? FileManager.default.removeItem(at: url)
+            throw NSError(domain: "BatchTransferManager", code: -3, userInfo: [NSLocalizedDescriptionKey: "断点文件校验失败，已清除，请重试"])
+        }
+    }
+
     func startBatch(
         items: [CameraMediaItem],
         client: any SonyCameraClient,
@@ -134,11 +205,20 @@ final class BatchTransferManager: ObservableObject {
         gpsLocationProvider: @escaping () -> CLLocation?
     ) {
         guard !isRunning, !items.isEmpty else { return }
+        Self.pruneStalePartials()
+        batchID = UUID()
 
-        let totalBytes = items.reduce(UInt64(0)) { acc, item in
-            if skipAlreadyImported && indexStore.isImported(item) { return acc }
-            return acc + item.sizeBytes
+        var totalBytes: UInt64 = 0
+        var largestRemaining: UInt64 = 0
+        for item in items {
+            if skipAlreadyImported && indexStore.isImported(item) { continue }
+            let resume = Self.partialSize(for: Self.partialURL(for: item))
+            let remaining = item.sizeBytes > resume ? item.sizeBytes - resume : 0
+            totalBytes += remaining
+            largestRemaining = max(largestRemaining, remaining)
         }
+        // Photos import may need a temporary second copy when the hard-link fallback runs.
+        totalBytes += largestRemaining
         let disk = Self.checkAvailableDiskSpace(requiredBytes: totalBytes)
         if !disk.ok {
             let needStr = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
@@ -162,6 +242,7 @@ final class BatchTransferManager: ObservableObject {
         gpsLocationProvider: @escaping () -> CLLocation?
     ) {
         guard !isRunning else { return }
+        batchID = UUID()
         var hasRetry = false
         for idx in queue.indices {
             if case .failed = queue[idx].state {
@@ -179,6 +260,7 @@ final class BatchTransferManager: ObservableObject {
     }
 
     func cancel() {
+        batchID = UUID()
         runTask?.cancel()
         runTask = nil
         isRunning = false
@@ -200,12 +282,15 @@ final class BatchTransferManager: ObservableObject {
     ) {
         isRunning = true
         statusBanner = "正在请求相册写入权限..."
+        let myBatch = batchID
 
         runTask = Task {
             let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard auth == .authorized || auth == .limited else {
-                statusBanner = "未授予相册添加权限，请在 iOS 设置中开启"
-                isRunning = false
+                if myBatch == batchID {
+                    statusBanner = "未授予相册添加权限，请在 iOS 设置中开启"
+                    isRunning = false
+                }
                 return
             }
 
@@ -214,7 +299,7 @@ final class BatchTransferManager: ObservableObject {
             var failedCount = 0
 
             for idx in queue.indices {
-                if Task.isCancelled { break }
+                if Task.isCancelled || myBatch != batchID { break }
                 guard case .pending = queue[idx].state else { continue }
 
                 let item = queue[idx].media
@@ -224,37 +309,84 @@ final class BatchTransferManager: ObservableObject {
                     continue
                 }
 
+                let partialURL = Self.partialURL(for: item)
+                let expectedBytes = item.sizeBytes
+                var resumeBytes = expectedBytes > 0 ? Self.partialSize(for: partialURL) : 0
+                if expectedBytes > 0 && resumeBytes > expectedBytes {
+                    // Stale or mismatched partial; restart from scratch.
+                    try? FileManager.default.removeItem(at: partialURL)
+                    resumeBytes = 0
+                }
+                guard myBatch == batchID else { return }
+
                 queue[idx].state = .downloading
                 currentFileName = item.displayFileName
-                statusBanner = "正在传输 \(item.displayFileName)（\(completedCount + 1)/\(queue.count)）..."
-
-                let tempURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("sfc-batch-\(UUID().uuidString)-\(item.displayFileName)")
-                defer { try? FileManager.default.removeItem(at: tempURL) }
+                if expectedBytes > 0 && resumeBytes > 0 {
+                    let pct = Int(Double(resumeBytes) / Double(expectedBytes) * 100)
+                    statusBanner = "正在续传 \(item.displayFileName)（从 \(pct)% 继续，\(completedCount + 1)/\(queue.count)）..."
+                } else {
+                    statusBanner = "正在传输 \(item.displayFileName)（\(completedCount + 1)/\(queue.count)）..."
+                }
 
                 do {
-                    _ = try await client.downloadOriginal(item: item, destinationURL: tempURL)
+                    if expectedBytes == 0 {
+                        // Backend does not report sizes (Scalar WebAPI): always full download.
+                        _ = try await client.downloadOriginal(item: item, destinationURL: partialURL)
+                    } else if resumeBytes < expectedBytes {
+                        _ = try await client.downloadOriginal(
+                            item: item,
+                            destinationURL: partialURL,
+                            resumeFromByteOffset: resumeBytes
+                        )
+                        let finalBytes = Self.partialSize(for: partialURL)
+                        if finalBytes != expectedBytes {
+                            try? FileManager.default.removeItem(at: partialURL)
+                            throw NSError(
+                                domain: "BatchTransferManager",
+                                code: -1,
+                                userInfo: [NSLocalizedDescriptionKey: "文件大小不一致（\(finalBytes)/\(expectedBytes) 字节），已清除断点"]
+                            )
+                        }
+                    }
+                    try Self.validatePartial(partialURL, item: item)
+                    guard myBatch == batchID else { return }
+
                     let gpsLoc = gpsLocationProvider()
                     let resType: PHAssetResourceType = item.isVideo ? .video : .photo
+                    // Photos infers the resource type from the file extension, so link/copy the
+                    // `.part` file under its real name before importing.
+                    let importURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("sfc-import-\(UUID().uuidString)-\(item.displayFileName)")
+                    defer { try? FileManager.default.removeItem(at: importURL) }
+                    if (try? FileManager.default.linkItem(at: partialURL, to: importURL)) == nil {
+                        try FileManager.default.copyItem(at: partialURL, to: importURL)
+                    }
                     try await PHPhotoLibrary.shared().performChanges {
                         let req = PHAssetCreationRequest.forAsset()
-                        req.addResource(with: resType, fileURL: tempURL, options: nil)
+                        req.addResource(with: resType, fileURL: importURL, options: nil)
                         if let gpsLoc {
                             req.location = gpsLoc
                         }
                     }
+                    guard myBatch == batchID else { return }
+                    try? FileManager.default.removeItem(at: partialURL)
                     indexStore.markImported(item)
                     queue[idx].state = .done
                     savedCount += 1
                 } catch is CancellationError {
-                    queue[idx].state = .pending
+                    if myBatch == batchID {
+                        queue[idx].state = .pending
+                    }
                     break
                 } catch {
-                    queue[idx].state = .failed(error.localizedDescription)
+                    if myBatch == batchID {
+                        queue[idx].state = .failed(error.localizedDescription)
+                    }
                     failedCount += 1
                 }
             }
 
+            guard myBatch == batchID else { return }
             currentFileName = ""
             isRunning = false
             if !Task.isCancelled {
