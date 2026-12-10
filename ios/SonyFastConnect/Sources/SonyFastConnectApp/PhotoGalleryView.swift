@@ -43,6 +43,13 @@ struct PhotoGalleryView: View {
     @State private var loadingKeys: Set<String> = []
     @State private var pagerSelection: Int?
 
+    // Date jump & drag multi-select
+    @State private var showDateJumper: Bool = false
+    @State private var pendingJumpDay: String?
+    @State private var frameBook = GalleryFrameBook()
+    @State private var isDragSelecting: Bool = false
+    private static let gallerySpace = "sfc.gallery.scroll"
+
     // Filters & sorting
     @State private var formatFilter: MediaFormatFilter = .all
     @State private var onlyUnimported: Bool = false
@@ -100,7 +107,7 @@ struct PhotoGalleryView: View {
         var order: [String] = []
         var buckets: [String: [CameraMediaItem]] = [:]
         for item in items {
-            let day = item.createdAt.map { Self.dayFormatter.string(from: $0) } ?? "未知日期"
+            let day = dayKey(for: item)
             if buckets[day] == nil {
                 order.append(day)
                 buckets[day] = []
@@ -108,6 +115,10 @@ struct PhotoGalleryView: View {
             buckets[day]?.append(item)
         }
         return order.map { DatePhotoGroup(id: $0, items: buckets[$0] ?? []) }
+    }
+
+    private func dayKey(for item: CameraMediaItem) -> String {
+        item.createdAt.map { Self.dayFormatter.string(from: $0) } ?? "未知日期"
     }
 
     var body: some View {
@@ -128,6 +139,7 @@ struct PhotoGalleryView: View {
                     if displayed.isEmpty {
                         emptyStateView
                     } else {
+                        ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 10, pinnedViews: [.sectionHeaders]) {
                                 ForEach(groups) { group in
@@ -145,7 +157,22 @@ struct PhotoGalleryView: View {
                                                             pagerSelection = idx
                                                         }
                                                     }
-                                                    .contextMenu {
+                                                    .background {
+                                                        if isSelecting {
+                                                            GeometryReader { geo in
+                                                                Color.clear.preference(
+                                                                    key: GalleryCellFrameKey.self,
+                                                                    value: [item.uniqueKey: geo.frame(in: .named(Self.gallerySpace))]
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    .modifier(SelectDragModifier(
+                                                        isEnabled: isSelecting,
+                                                        gesture: dragSelectGesture(for: item)
+                                                    ))
+                                                    .contentShape(Rectangle())
+                                                    .modifier(SelectAwareContextMenu(isEnabled: !isSelecting) {
                                                         Button {
                                                             Task { await downloadAndSaveOriginal(item) }
                                                         } label: {
@@ -174,7 +201,7 @@ struct PhotoGalleryView: View {
                                                                 )
                                                             }
                                                         }
-                                                    }
+                                                    })
                                             }
                                         }
                                         .padding(.horizontal, 3)
@@ -198,6 +225,15 @@ struct PhotoGalleryView: View {
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6)
                                         .background(.regularMaterial)
+                                        .id(group.id)
+                                        .onAppear {
+                                            if pendingJumpDay == group.id {
+                                                pendingJumpDay = nil
+                                                withAnimation(.easeInOut(duration: 0.28)) {
+                                                    proxy.scrollTo(group.id, anchor: .top)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -219,6 +255,22 @@ struct PhotoGalleryView: View {
                         .refreshable {
                             await refreshMediaList()
                         }
+                        .coordinateSpace(.named(Self.gallerySpace))
+                        .onPreferenceChange(GalleryCellFrameKey.self) { frameBook.frames = $0 }
+                        .onChange(of: pendingJumpDay) { _, day in
+                            guard let day else { return }
+                            // Best-effort early scroll; the header's onAppear is the reliable path.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                                guard pendingJumpDay == day else { return }
+                                withAnimation(.easeInOut(duration: 0.28)) {
+                                    proxy.scrollTo(day, anchor: .top)
+                                }
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                if pendingJumpDay == day { pendingJumpDay = nil }
+                            }
+                        }
+                        }
                     }
 
                     if isSelecting {
@@ -230,6 +282,7 @@ struct PhotoGalleryView: View {
                 if !isSelecting && !batchManager.isRunning && !unimportedItems.isEmpty, let activeClient = client {
                     Button {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        resetSelectDragState()
                         batchManager.startBatch(
                             items: unimportedItems,
                             client: activeClient,
@@ -288,6 +341,13 @@ struct PhotoGalleryView: View {
                 }
 
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        showDateJumper = true
+                    } label: {
+                        Image(systemName: "calendar")
+                    }
+                    .disabled(filtered.isEmpty)
+
                     Menu {
                         Section("格式筛选") {
                             ForEach(MediaFormatFilter.allCases, id: \.rawValue) { f in
@@ -346,7 +406,10 @@ struct PhotoGalleryView: View {
                     if !filtered.isEmpty {
                         Button(isSelecting ? "完成" : "选择") {
                             isSelecting.toggle()
-                            if !isSelecting { selectedKeys.removeAll() }
+                            if !isSelecting {
+                                selectedKeys.removeAll()
+                                resetSelectDragState()
+                            }
                         }
                         .disabled(batchManager.isRunning)
                     }
@@ -354,8 +417,14 @@ struct PhotoGalleryView: View {
             }
             .onChange(of: selectedSlotFilter) { _, _ in
                 selectedKeys.removeAll()
+                resetSelectDragState()
                 if client != nil {
                     Task { await refreshMediaList() }
+                }
+            }
+            .sheet(isPresented: $showDateJumper) {
+                DateJumpSheet(items: filtered) { day in
+                    jumpToDate(day, in: filtered)
                 }
             }
             .onAppear {
@@ -416,6 +485,7 @@ struct PhotoGalleryView: View {
                     selectedKeys.removeAll()
                     isSelecting = false
                     pagerSelection = nil
+                    resetSelectDragState()
                 }
             }
         }
@@ -510,6 +580,7 @@ struct PhotoGalleryView: View {
                 guard let client, !selectedItems.isEmpty else { return }
                 isSelecting = false
                 selectedKeys.removeAll()
+                resetSelectDragState()
                 batchManager.startBatch(
                     items: selectedItems,
                     client: client,
@@ -607,6 +678,67 @@ struct PhotoGalleryView: View {
         }
     }
 
+    // MARK: - Date Jump & Drag Select
+
+    private func jumpToDate(_ day: String, in items: [CameraMediaItem]) {
+        if let index = items.firstIndex(where: { dayKey(for: $0) == day }) {
+            visibleLimit = max(visibleLimit, index + 1)
+        }
+        pendingJumpDay = day
+    }
+
+    private func dragSelectGesture(for item: CameraMediaItem) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.4)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.gallerySpace)))
+            .onChanged { value in
+                switch value {
+                case .second(true, let drag):
+                    if !isDragSelecting {
+                        isDragSelecting = true
+                        frameBook.lastPoint = drag?.location
+                        insertSelection(item.uniqueKey)
+                    }
+                    if let drag {
+                        selectItems(at: drag.location)
+                    }
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                isDragSelecting = false
+                frameBook.lastPoint = nil
+            }
+    }
+
+    private func insertSelection(_ key: String) {
+        if selectedKeys.insert(key).inserted {
+            UISelectionFeedbackGenerator().selectionChanged()
+        }
+    }
+
+    private func selectItems(at point: CGPoint) {
+        let previous = frameBook.lastPoint ?? point
+        frameBook.lastPoint = point
+        let dx = point.x - previous.x
+        let dy = point.y - previous.y
+        let steps = max(1, Int(max(abs(dx), abs(dy)) / 8))
+        for step in 0...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            let sample = CGPoint(x: previous.x + dx * t, y: previous.y + dy * t)
+            for (key, frame) in frameBook.frames where frame.contains(sample) {
+                insertSelection(key)
+            }
+        }
+    }
+
+    private func resetSelectDragState() {
+        frameBook.frames = [:]
+        frameBook.lastPoint = nil
+        isDragSelecting = false
+        pendingJumpDay = nil
+    }
+
     @MainActor
     private func showToast(_ text: String) {
         let token = UUID()
@@ -623,6 +755,7 @@ struct PhotoGalleryView: View {
     @MainActor
     private func refreshMediaList() async {
         guard let client else { return }
+        resetSelectDragState()
         let slot = UInt32(selectedSlotFilter)
         isLoadingMedia = true
         defer { isLoadingMedia = false }
@@ -914,6 +1047,113 @@ private struct ZoomablePhotoPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Date Jump & Drag Select Support
+
+/// Reference container so per-scroll frame updates don't invalidate the gallery body.
+private final class GalleryFrameBook {
+    var frames: [String: CGRect] = [:]
+    var lastPoint: CGPoint?
+}
+
+private struct GalleryCellFrameKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+private struct SelectDragModifier<G: Gesture>: ViewModifier {
+    let isEnabled: Bool
+    let gesture: G
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.gesture(gesture)
+        } else {
+            content
+        }
+    }
+}
+
+private struct SelectAwareContextMenu<M: View>: ViewModifier {
+    let isEnabled: Bool
+    let menu: () -> M
+
+    init(isEnabled: Bool, @ViewBuilder menu: @escaping () -> M) {
+        self.isEnabled = isEnabled
+        self.menu = menu
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.contextMenu { menu() }
+        } else {
+            content
+        }
+    }
+}
+
+private struct DateJumpSheet: View {
+    private struct DayCountEntry: Identifiable {
+        let day: String
+        let count: Int
+        var id: String { day }
+    }
+
+    let items: [CameraMediaItem]
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private static let dayFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    private var dayCounts: [DayCountEntry] {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for item in items {
+            let day = item.createdAt.map { Self.dayFormatter.string(from: $0) } ?? "未知日期"
+            if counts[day] == nil { order.append(day) }
+            counts[day, default: 0] += 1
+        }
+        return order.map { DayCountEntry(day: $0, count: counts[$0] ?? 0) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(dayCounts) { entry in
+                Button {
+                    onSelect(entry.day)
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text(entry.day)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text("\(entry.count) 张")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("跳转到日期")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 #endif
