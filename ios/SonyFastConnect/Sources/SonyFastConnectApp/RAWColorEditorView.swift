@@ -51,7 +51,7 @@ struct RAWColorEditorView: View {
     @State private var metadata: RAWPhotoMetadata?
     @State private var previewImage: UIImage?
     @State private var originalImage: UIImage?
-    @State private var histogramBins: [Float] = []
+    @State private var rgbHistogram: RGBHistogramBins?
 
     @State private var adjustments: RAWGradingAdjustments = .neutral
     @State private var activePreset: RAWColorPreset = .original
@@ -59,6 +59,11 @@ struct RAWColorEditorView: View {
     @State private var selectedTab: EditorTab = .presets
     @State private var showHistogram: Bool = true
     @State private var isComparingOriginal: Bool = false
+
+    @State private var zoomScale: CGFloat = 1
+    @State private var lastZoomScale: CGFloat = 1
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
 
     @State private var loadingStage: String? = "正在准备图像..."
     @State private var errorMessage: String?
@@ -75,21 +80,20 @@ struct RAWColorEditorView: View {
                 // Preview Canvas
                 ZStack {
                     if let displayImg = isComparingOriginal ? (originalImage ?? previewImage) : previewImage {
-                        Image(uiImage: displayImg)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { _ in
-                                        if !isComparingOriginal {
-                                            isComparingOriginal = true
-                                        }
-                                    }
-                                    .onEnded { _ in
-                                        isComparingOriginal = false
-                                    }
-                            )
+                        GeometryReader { geo in
+                            let fitted = fittedImageSize(displayImg, in: geo.size)
+                            Image(uiImage: displayImg)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .scaleEffect(zoomScale)
+                                .offset(panOffset)
+                                .clipped()
+                                .contentShape(Rectangle())
+                                .gesture(panOrCompareGesture(fitted: fitted, container: geo.size))
+                                .simultaneousGesture(zoomGesture(fitted: fitted, container: geo.size))
+                                .simultaneousGesture(doubleTapZoomGesture)
+                        }
                     } else if let err = errorMessage {
                         VStack(spacing: 12) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -127,7 +131,7 @@ struct RAWColorEditorView: View {
                                     .padding(.vertical, 4)
                                     .background(AppleTheme.cameraGold)
                                     .clipShape(Capsule())
-                            } else if previewImage != nil {
+                            } else if previewImage != nil && zoomScale <= 1.005 {
                                 Text("长按对比原图")
                                     .font(.caption2)
                                     .foregroundStyle(.white.opacity(0.55))
@@ -137,8 +141,8 @@ struct RAWColorEditorView: View {
                                     .clipShape(Capsule())
                             }
                             Spacer()
-                            if showHistogram && !histogramBins.isEmpty {
-                                EditorHistogramView(bins: histogramBins)
+                            if showHistogram, let rgbHistogram {
+                                EditorHistogramView(histogram: rgbHistogram)
                                     .frame(width: 112, height: 42)
                                     .padding(5)
                                     .background(.black.opacity(0.55))
@@ -303,6 +307,85 @@ struct RAWColorEditorView: View {
         }
     }
 
+    // MARK: - Preview Zoom & Pan
+
+    private func panOrCompareGesture(fitted: CGSize, container: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if zoomScale > 1.005 {
+                    isComparingOriginal = false
+                    panOffset = clampedPanOffset(
+                        CGSize(
+                            width: lastPanOffset.width + value.translation.width,
+                            height: lastPanOffset.height + value.translation.height
+                        ),
+                        fitted: fitted,
+                        container: container,
+                        scale: zoomScale
+                    )
+                } else if !isComparingOriginal {
+                    isComparingOriginal = true
+                }
+            }
+            .onEnded { _ in
+                if zoomScale > 1.005 {
+                    lastPanOffset = panOffset
+                } else {
+                    isComparingOriginal = false
+                }
+            }
+    }
+
+    private func zoomGesture(fitted: CGSize, container: CGSize) -> some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                isComparingOriginal = false
+                zoomScale = min(max(lastZoomScale * value.magnification, 1), 6)
+            }
+            .onEnded { _ in
+                lastZoomScale = zoomScale
+                if zoomScale <= 1.005 {
+                    zoomScale = 1
+                    panOffset = .zero
+                    lastPanOffset = .zero
+                } else {
+                    panOffset = clampedPanOffset(panOffset, fitted: fitted, container: container, scale: zoomScale)
+                    lastPanOffset = panOffset
+                }
+            }
+    }
+
+    private var doubleTapZoomGesture: some Gesture {
+        TapGesture(count: 2).onEnded {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if zoomScale > 1.005 {
+                    zoomScale = 1
+                } else {
+                    zoomScale = 2.5
+                }
+                panOffset = .zero
+                lastZoomScale = zoomScale
+                lastPanOffset = .zero
+            }
+        }
+    }
+
+    private func fittedImageSize(_ image: UIImage, in container: CGSize) -> CGSize {
+        guard image.size.width > 0, image.size.height > 0,
+              container.width > 0, container.height > 0 else { return .zero }
+        let scale = min(container.width / image.size.width, container.height / image.size.height)
+        return CGSize(width: image.size.width * scale, height: image.size.height * scale)
+    }
+
+    private func clampedPanOffset(_ proposed: CGSize, fitted: CGSize, container: CGSize, scale: CGFloat) -> CGSize {
+        let maxX = max(0, (fitted.width * scale - container.width) / 2)
+        let maxY = max(0, (fitted.height * scale - container.height) / 2)
+        return CGSize(
+            width: min(max(proposed.width, -maxX), maxX),
+            height: min(max(proposed.height, -maxY), maxY)
+        )
+    }
+
     // MARK: - Bottom Grading Deck
 
     private var gradingDeck: some View {
@@ -426,13 +509,13 @@ struct RAWColorEditorView: View {
                     display: String(format: "%+.2f", adjustments.exposure)
                 )
                 gradingSlider(
-                    title: "高光恢复",
+                    title: "高光",
                     value: $adjustments.highlights,
                     range: -1.0...1.0,
                     display: String(format: "%+.0f", adjustments.highlights * 100)
                 )
                 gradingSlider(
-                    title: "阴影提亮",
+                    title: "阴影",
                     value: $adjustments.shadows,
                     range: -1.0...1.0,
                     display: String(format: "%+.0f", adjustments.shadows * 100)
@@ -594,6 +677,10 @@ struct RAWColorEditorView: View {
             self.originalImage = loaded.originalPreview
             self.previewImage = loaded.originalPreview
             self.loadingStage = nil
+            self.zoomScale = 1
+            self.lastZoomScale = 1
+            self.panOffset = .zero
+            self.lastPanOffset = .zero
             scheduleRender()
         } catch {
             self.loadingStage = nil
@@ -610,7 +697,7 @@ struct RAWColorEditorView: View {
             guard !Task.isCancelled else { return }
             if let result = await engine.renderPreview(adjustments: adj, lut: lut), !Task.isCancelled {
                 self.previewImage = result.previewImage
-                self.histogramBins = result.histogramBins
+                self.rgbHistogram = result.histogram
             }
         }
     }
@@ -658,24 +745,34 @@ struct RAWColorEditorView: View {
 }
 
 private struct EditorHistogramView: View {
-    let bins: [Float]
+    let histogram: RGBHistogramBins
 
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            let step = w / CGFloat(max(bins.count, 1))
-            Path { path in
-                path.move(to: CGPoint(x: 0, y: h))
-                for (i, val) in bins.enumerated() {
-                    let x = CGFloat(i) * step
-                    let y = h - CGFloat(min(max(val, 0), 1)) * h
-                    path.addLine(to: CGPoint(x: x, y: y))
-                }
-                path.addLine(to: CGPoint(x: w, y: h))
-                path.closeSubpath()
+            ZStack {
+                channelPath(histogram.red, width: w, height: h)
+                    .fill(Color.red.opacity(0.55))
+                channelPath(histogram.green, width: w, height: h)
+                    .fill(Color.green.opacity(0.55))
+                channelPath(histogram.blue, width: w, height: h)
+                    .fill(Color.blue.opacity(0.55))
             }
-            .fill(Color.white.opacity(0.8))
+        }
+    }
+
+    private func channelPath(_ bins: [Float], width w: CGFloat, height h: CGFloat) -> Path {
+        Path { path in
+            path.move(to: CGPoint(x: 0, y: h))
+            let step = w / CGFloat(max(bins.count, 1))
+            for (i, val) in bins.enumerated() {
+                let x = CGFloat(i) * step
+                let y = h - CGFloat(min(max(val, 0), 1)) * h
+                path.addLine(to: CGPoint(x: x, y: y))
+            }
+            path.addLine(to: CGPoint(x: w, y: h))
+            path.closeSubpath()
         }
     }
 }

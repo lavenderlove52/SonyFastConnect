@@ -10,8 +10,8 @@ import CLibRaw
 struct RAWGradingAdjustments: Equatable, Sendable {
     var exposure: Double = 0.0        // -3.0 ... +3.0 EV
     var contrast: Double = 1.0        // 0.5 ... 1.5
-    var highlights: Double = 0.0      // -1.0 ... +1.0 (+ recovers bright highlights)
-    var shadows: Double = 0.0         // -1.0 ... +1.0 (+ lifts dark shadows)
+    var highlights: Double = 0.0      // -1.0 ... +1.0 (Lightroom convention: negative recovers, positive lifts)
+    var shadows: Double = 0.0         // -1.0 ... +1.0 (positive lifts dark shadows, negative deepens them)
     var temperature: Double = 0.0     // -100 ... +100 (cool <-> warm)
     var tint: Double = 0.0            // -100 ... +100 (green <-> magenta)
     var vibrance: Double = 0.0        // -1.0 ... +1.0
@@ -110,43 +110,43 @@ enum RAWColorPreset: String, CaseIterable, Identifiable {
             return .neutral
         case .sonyFL:
             return RAWGradingAdjustments(
-                exposure: 0.15, contrast: 1.12, highlights: 0.30, shadows: 0.18,
+                exposure: 0.15, contrast: 1.12, highlights: -0.30, shadows: 0.18,
                 temperature: 12, tint: -4, vibrance: 0.15, saturation: 0.92,
                 sharpness: 0.25, vignette: 0.25, fade: 0.08
             )
         case .sonyIN:
             return RAWGradingAdjustments(
-                exposure: 0.20, contrast: 0.92, highlights: 0.25, shadows: 0.30,
+                exposure: 0.20, contrast: 0.92, highlights: -0.25, shadows: 0.30,
                 temperature: -8, tint: 6, vibrance: -0.10, saturation: 0.82,
                 sharpness: 0.10, vignette: 0.20, fade: 0.14
             )
         case .sonyVV:
             return RAWGradingAdjustments(
-                exposure: 0.15, contrast: 1.14, highlights: 0.20, shadows: 0.12,
+                exposure: 0.15, contrast: 1.14, highlights: -0.20, shadows: 0.12,
                 temperature: 5, tint: 0, vibrance: 0.35, saturation: 1.15,
                 sharpness: 0.35, vignette: 0.0, fade: 0.0
             )
         case .sonyPT:
             return RAWGradingAdjustments(
-                exposure: 0.22, contrast: 0.96, highlights: 0.30, shadows: 0.25,
+                exposure: 0.22, contrast: 0.96, highlights: -0.30, shadows: 0.25,
                 temperature: 10, tint: 4, vibrance: 0.10, saturation: 0.96,
                 sharpness: 0.10, vignette: 0.0, fade: 0.03
             )
         case .japaneseFresh:
             return RAWGradingAdjustments(
-                exposure: 0.45, contrast: 0.88, highlights: 0.35, shadows: 0.35,
+                exposure: 0.45, contrast: 0.88, highlights: -0.35, shadows: 0.35,
                 temperature: -18, tint: -6, vibrance: 0.12, saturation: 0.90,
                 sharpness: 0.15, vignette: 0.0, fade: 0.08
             )
         case .cinematic:
             return RAWGradingAdjustments(
-                exposure: 0.0, contrast: 1.22, highlights: 0.35, shadows: 0.14,
+                exposure: 0.0, contrast: 1.22, highlights: -0.35, shadows: 0.14,
                 temperature: 18, tint: -8, vibrance: 0.18, saturation: 0.88,
                 sharpness: 0.30, vignette: 0.45, fade: 0.06
             )
         case .mono:
             return RAWGradingAdjustments(
-                exposure: 0.10, contrast: 1.25, highlights: 0.25, shadows: 0.15,
+                exposure: 0.10, contrast: 1.25, highlights: -0.25, shadows: 0.15,
                 temperature: 0, tint: 0, vibrance: 0.0, saturation: 0.0,
                 sharpness: 0.35, vignette: 0.35, fade: 0.04
             )
@@ -163,9 +163,17 @@ struct RAWPhotoMetadata: Sendable {
     let isLibRaw14Bit: Bool
 }
 
+struct RGBHistogramBins: Sendable, Equatable {
+    let red: [Float]
+    let green: [Float]
+    let blue: [Float]
+
+    static let empty = RGBHistogramBins(red: [], green: [], blue: [])
+}
+
 struct RAWRenderResult: Sendable {
     let previewImage: UIImage
-    let histogramBins: [Float]
+    let histogram: RGBHistogramBins
 }
 
 /// 14-bit Sony ARW RAW (`LibRaw` 0.22+) + Metal `CIContext` Display P3 grading engine.
@@ -244,8 +252,8 @@ actor RAWColorGradingEngine {
         guard let cg = ciContext.createCGImage(graded, from: graded.extent, format: .RGBA8, colorSpace: displayP3) else {
             return nil
         }
-        let hist = computeHistogram(from: graded)
-        return RAWRenderResult(previewImage: UIImage(cgImage: cg), histogramBins: hist)
+        let hist = computeRGBHistogram(from: graded)
+        return RAWRenderResult(previewImage: UIImage(cgImage: cg), histogram: hist)
     }
 
     /// Re-decodes at full sensor resolution (33MP/24MP) and exports Display P3 JPEG Data.
@@ -411,13 +419,27 @@ actor RAWColorGradingEngine {
             if let out = nr.outputImage { img = out }
         }
 
-        // 3. Highlight & Shadow Recovery
+        // 3. Highlight & Shadow Recovery (Lightroom convention: negative recovers, positive lifts)
         if abs(a.highlights) > 0.005 || abs(a.shadows) > 0.005 {
             let f = CIFilter.highlightShadowAdjust()
             f.inputImage = img
-            f.highlightAmount = Float(max(0.0, min(1.0, 1.0 - a.highlights * 0.70)))
+            // CIHighlightShadowAdjust can only compress highlights (1.0 = untouched, lower = darker).
+            f.highlightAmount = Float(max(0.0, min(1.0, 1.0 + min(0.0, a.highlights) * 0.70)))
             f.shadowAmount = Float(max(-1.0, min(1.0, a.shadows * 0.90)))
             if let out = f.outputImage { img = out }
+        }
+
+        // 3b. highlightAmount cannot brighten, so positive highlights lift the upper tones via a curve.
+        if a.highlights > 0.005 {
+            let lift = CGFloat(a.highlights) * 0.06
+            let curve = CIFilter.toneCurve()
+            curve.inputImage = img
+            curve.point0 = CGPoint(x: 0.0, y: 0.0)
+            curve.point1 = CGPoint(x: 0.25, y: 0.25)
+            curve.point2 = CGPoint(x: 0.5, y: 0.5 + lift * 0.35)
+            curve.point3 = CGPoint(x: 0.75, y: 0.75 + lift)
+            curve.point4 = CGPoint(x: 1.0, y: 1.0)
+            if let out = curve.outputImage { img = out }
         }
 
         // 4. Contrast & Saturation
@@ -491,14 +513,14 @@ actor RAWColorGradingEngine {
         return img
     }
 
-    private func computeHistogram(from image: CIImage) -> [Float] {
+    private func computeRGBHistogram(from image: CIImage) -> RGBHistogramBins {
         let bins = 64
         let histFilter = CIFilter.areaHistogram()
         histFilter.inputImage = image
         histFilter.extent = image.extent
         histFilter.count = bins
         histFilter.scale = 1.0
-        guard let histImg = histFilter.outputImage else { return [] }
+        guard let histImg = histFilter.outputImage else { return .empty }
 
         var raw = [UInt8](repeating: 0, count: bins * 4)
         ciContext.render(
@@ -510,17 +532,24 @@ actor RAWColorGradingEngine {
             colorSpace: nil
         )
 
-        var values = [Float](repeating: 0, count: bins)
+        var red = [Float](repeating: 0, count: bins)
+        var green = [Float](repeating: 0, count: bins)
+        var blue = [Float](repeating: 0, count: bins)
         var maxVal: Float = 1
         for i in 0..<bins {
             let r = Float(raw[i * 4])
             let g = Float(raw[i * 4 + 1])
             let b = Float(raw[i * 4 + 2])
-            let luma = 0.299 * r + 0.587 * g + 0.114 * b
-            values[i] = luma
-            if luma > maxVal { maxVal = luma }
+            red[i] = r
+            green[i] = g
+            blue[i] = b
+            maxVal = max(maxVal, max(max(r, g), b))
         }
-        return values.map { $0 / maxVal }
+        return RGBHistogramBins(
+            red: red.map { $0 / maxVal },
+            green: green.map { $0 / maxVal },
+            blue: blue.map { $0 / maxVal }
+        )
     }
 }
 #endif
