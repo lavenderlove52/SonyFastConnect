@@ -19,6 +19,8 @@ struct StoredLUTItem: Identifiable, Equatable, Sendable {
 
 @MainActor
 final class LUTLibraryStore: ObservableObject {
+    static let shared = LUTLibraryStore()
+
     @Published private(set) var savedLUTs: [StoredLUTItem] = []
 
     static var lutsDirectory: URL {
@@ -53,9 +55,24 @@ final class LUTLibraryStore: ObservableObject {
 
         let fm = FileManager.default
         try fm.createDirectory(at: Self.lutsDirectory, withIntermediateDirectories: true)
-        let dest = Self.lutsDirectory.appendingPathComponent(sourceURL.lastPathComponent)
+
+        let rawBase = sourceURL.deletingPathExtension().lastPathComponent
+        let cleanBase = Self.sanitizeBaseName(rawBase) ?? "LUT"
+        var dest = Self.lutsDirectory.appendingPathComponent("\(cleanBase).cube")
+
+        // If user picked a file already inside our LUT library, return it directly instead of deleting it!
+        if sourceURL.standardizedFileURL.path.caseInsensitiveCompare(dest.standardizedFileURL.path) == .orderedSame {
+            reload()
+            return StoredLUTItem(id: dest.lastPathComponent, name: dest.deletingPathExtension().lastPathComponent, fileURL: dest)
+        }
+
+        // Never silently overwrite an existing LUT; append a numeric suffix on name conflict.
         if fm.fileExists(atPath: dest.path) {
-            try fm.removeItem(at: dest)
+            var suffix = 2
+            while fm.fileExists(atPath: dest.path) {
+                dest = Self.lutsDirectory.appendingPathComponent("\(cleanBase)_\(suffix).cube")
+                suffix += 1
+            }
         }
         try fm.copyItem(at: sourceURL, to: dest)
         reload()
@@ -65,6 +82,42 @@ final class LUTLibraryStore: ObservableObject {
     func delete(_ item: StoredLUTItem) {
         try? FileManager.default.removeItem(at: item.fileURL)
         reload()
+    }
+
+    /// Renames a saved `.cube` LUT in `Documents/LUTs/` with dotfile protection,
+    /// APFS case-only rename support, and conflict refusal.
+    func rename(_ item: StoredLUTItem, to rawNewName: String) throws -> StoredLUTItem {
+        guard let baseName = Self.sanitizeBaseName(rawNewName) else {
+            throw NSError(domain: "LUTLibraryStore", code: -1, userInfo: [NSLocalizedDescriptionKey: "名称不能为空或以点号开头"])
+        }
+        let dest = Self.lutsDirectory.appendingPathComponent("\(baseName).cube")
+        guard dest.standardizedFileURL != item.fileURL.standardizedFileURL else { return item }
+
+        let isCaseOnlyRename = dest.lastPathComponent.caseInsensitiveCompare(item.fileURL.lastPathComponent) == .orderedSame
+        if !isCaseOnlyRename && FileManager.default.fileExists(atPath: dest.path) {
+            throw NSError(domain: "LUTLibraryStore", code: -2, userInfo: [NSLocalizedDescriptionKey: "已存在同名 LUT：\(baseName)"])
+        }
+        try FileManager.default.moveItem(at: item.fileURL, to: dest)
+        reload()
+        return StoredLUTItem(id: dest.lastPathComponent, name: baseName, fileURL: dest)
+    }
+
+    private static func sanitizeBaseName(_ raw: String) -> String? {
+        var s = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+        if s.lowercased().hasSuffix(".cube") {
+            s = String(s.dropLast(5))
+        }
+        // Strip leading dots so the file can never become a hidden dotfile skipped by `reload()`.
+        while s.hasPrefix(".") {
+            s.removeFirst()
+        }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
     }
 }
 
@@ -453,10 +506,16 @@ actor LivePhotoExporter {
         guard writer.startWriting() else {
             throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -4, userInfo: [NSLocalizedDescriptionKey: "无法启动 Live 视频写入器"])
         }
+        defer {
+            if writer.status != .completed && writer.status != .unknown {
+                writer.cancelWriting()
+            }
+        }
         writer.startSession(atSourceTime: .zero)
 
-        // 3. Frame-by-frame Metal GPU composite + LUT grading + cover frame capture
-        var coverCIImage: CIImage?
+        // 3. Frame-by-frame Metal GPU composite + LUT grading + immediate cover CGImage capture
+        // (rendering coverCG inside the loop avoids holding lazy CIImage references to recycled CVPixelBuffers).
+        var coverCGImage: CGImage?
         let canvasRect = CGRect(x: 0, y: 0, width: width, height: height)
 
         for frameIdx in 0..<totalFrames {
@@ -480,11 +539,15 @@ actor LivePhotoExporter {
                 colorLook: request.colorLook
             )
 
-            if frameIdx == coverFrameIndex {
-                coverCIImage = composed
+            if frameIdx == coverFrameIndex || coverCGImage == nil {
+                coverCGImage = ciContext.createCGImage(composed, from: canvasRect, format: .RGBA8, colorSpace: displayP3)
             }
 
             while !videoInput.isReadyForMoreMediaData {
+                try Task.checkCancellation()
+                if writer.status == .failed || writer.status == .cancelled {
+                    throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -6, userInfo: [NSLocalizedDescriptionKey: "Live 视频写入中断"])
+                }
                 try await Task.sleep(nanoseconds: 5_000_000)
             }
 
@@ -492,11 +555,15 @@ actor LivePhotoExporter {
                 throw NSError(domain: "LivePhotoExporter", code: -5, userInfo: [NSLocalizedDescriptionKey: "无法分配 GPU 帧缓冲区"])
             }
             var pixelBuffer: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
-            guard let pb = pixelBuffer else { continue }
+            let pbStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
+            guard pbStatus == kCVReturnSuccess, let pb = pixelBuffer else {
+                throw NSError(domain: "LivePhotoExporter", code: -5, userInfo: [NSLocalizedDescriptionKey: "创建像素缓冲失败（\(pbStatus)）"])
+            }
 
             ciContext.render(composed, to: pb, bounds: canvasRect, colorSpace: displayP3)
-            adaptor.append(pb, withPresentationTime: pts)
+            guard adaptor.append(pb, withPresentationTime: pts) else {
+                throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -6, userInfo: [NSLocalizedDescriptionKey: "写入视频帧失败"])
+            }
 
             if frameIdx % 5 == 0 || frameIdx == totalFrames - 1 {
                 let p = 0.1 + 0.72 * (Double(frameIdx + 1) / Double(totalFrames))
@@ -506,6 +573,10 @@ actor LivePhotoExporter {
 
         // Write `still-image-time` metadata group at the cover frame timestamp
         while !metaInput.isReadyForMoreMediaData {
+            try Task.checkCancellation()
+            if writer.status == .failed || writer.status == .cancelled {
+                throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -6, userInfo: [NSLocalizedDescriptionKey: "Live 元数据写入中断"])
+            }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         let stillItem = AVMutableMetadataItem()
@@ -528,8 +599,7 @@ actor LivePhotoExporter {
 
         // 4. Write paired Key Photo JPEG with MakerApple `"17": assetIdentifier`
         onProgress(0.86, "正在生成配对封面图...")
-        guard let coverCI = coverCIImage,
-              let coverCG = ciContext.createCGImage(coverCI, from: canvasRect, format: .RGBA8, colorSpace: displayP3) else {
+        guard let coverCG = coverCGImage else {
             throw NSError(domain: "LivePhotoExporter", code: -7, userInfo: [NSLocalizedDescriptionKey: "生成封面图失败"])
         }
         try writePairedLivePhotoJPEG(cgImage: coverCG, assetIdentifier: assetIdentifier, to: jpgURL)
@@ -627,20 +697,28 @@ actor LivePhotoExporter {
             return img
 
         case .slog3ToRec709:
-            // Classic Sony S-Log3 -> Rec.709 S-curve + saturation + gentle warmth
-            let curve = CIFilter.toneCurve()
-            curve.inputImage = img
-            curve.point0 = CGPoint(x: 0.0, y: 0.0)
-            curve.point1 = CGPoint(x: 0.22, y: 0.12)
-            curve.point2 = CGPoint(x: 0.45, y: 0.48)
-            curve.point3 = CGPoint(x: 0.72, y: 0.84)
-            curve.point4 = CGPoint(x: 1.0, y: 1.0)
-            if let out = curve.outputImage { img = out }
+            // Classic Sony S-Log3 -> Rec.709 S-curve in perceptual sRGB gamma space + saturation
+            let toSRGB = CIFilter.linearToSRGBToneCurve()
+            toSRGB.inputImage = img
+            if let srgb = toSRGB.outputImage {
+                let curve = CIFilter.toneCurve()
+                curve.inputImage = srgb
+                curve.point0 = CGPoint(x: 0.0, y: 0.0)
+                curve.point1 = CGPoint(x: 0.22, y: 0.12)
+                curve.point2 = CGPoint(x: 0.45, y: 0.48)
+                curve.point3 = CGPoint(x: 0.72, y: 0.84)
+                curve.point4 = CGPoint(x: 1.0, y: 1.0)
+                if let curved = curve.outputImage {
+                    let toLinear = CIFilter.sRGBToneCurveToLinear()
+                    toLinear.inputImage = curved
+                    if let out = toLinear.outputImage { img = out }
+                }
+            }
 
             let cc = CIFilter.colorControls()
             cc.inputImage = img
-            cc.contrast = 1.18
-            cc.saturation = 1.32
+            cc.contrast = 1.16
+            cc.saturation = 1.30
             if let out = cc.outputImage { img = out }
             return img
 
@@ -771,7 +849,7 @@ private final class ClipFrameReader {
 
     func frame(atRelativeSeconds relSec: Double) -> CIImage? {
         let targetAbs = startSeconds + relSec
-        while nextPTS < targetAbs {
+        while nextPTS <= targetAbs {
             if let n = nextImage {
                 lastImage = n
             }
@@ -787,6 +865,10 @@ private final class ClipFrameReader {
             let normalized = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.minX, y: -oriented.extent.minY))
             nextImage = normalized
             nextPTS = pts
+            if pts >= targetAbs {
+                lastImage = normalized
+                break
+            }
         }
         return lastImage ?? nextImage
     }

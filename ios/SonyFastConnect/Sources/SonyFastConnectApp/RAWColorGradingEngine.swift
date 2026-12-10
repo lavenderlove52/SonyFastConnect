@@ -154,6 +154,87 @@ enum RAWColorPreset: String, CaseIterable, Identifiable {
     }
 }
 
+struct PhotoEXIFInfo: Sendable, Equatable {
+    let cameraModel: String
+    let lensModel: String
+    let focalLength: String?
+    let aperture: String?
+    let shutterSpeed: String?
+    let iso: String?
+
+    var compactLine: String {
+        [shutterSpeed, aperture, iso, focalLength]
+            .compactMap { $0 }
+            .joined(separator: " · ")
+    }
+
+    var spaceSeparatedLine: String {
+        [focalLength, aperture, shutterSpeed, iso]
+            .compactMap { $0 }
+            .joined(separator: "  ")
+    }
+
+    var isEmpty: Bool {
+        compactLine.isEmpty && cameraModel.isEmpty && lensModel.isEmpty
+    }
+}
+
+/// Shared ImageIO EXIF parser for JPEG/HEIF/screennail data and files.
+enum ImageIOEXIFReader {
+    static func extract(from data: Data) -> PhotoEXIFInfo? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return extract(from: source)
+    }
+
+    static func extract(from fileURL: URL) -> PhotoEXIFInfo? {
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        return extract(from: source)
+    }
+
+    static func extract(from source: CGImageSource) -> PhotoEXIFInfo? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any]
+
+        let model = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lens = (exif?[kCGImagePropertyExifLensModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        var focalText: String?
+        if let focal = exif?[kCGImagePropertyExifFocalLength] as? Double, focal > 0 {
+            focalText = String(format: "%.0fmm", focal)
+        }
+        var apertureText: String?
+        if let fNumber = exif?[kCGImagePropertyExifFNumber] as? Double, fNumber > 0 {
+            apertureText = String(format: "f/%.1f", fNumber)
+        }
+        var shutterText: String?
+        if let exposure = exif?[kCGImagePropertyExifExposureTime] as? Double, exposure > 0 {
+            if exposure < 1.0 {
+                shutterText = "1/\(Int((1.0 / exposure).rounded()))s"
+            } else {
+                shutterText = String(format: "%.1fs", exposure)
+            }
+        }
+        var isoText: String?
+        if let isoValues = exif?[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber],
+           let iso = isoValues.first?.intValue, iso > 0 {
+            isoText = "ISO \(iso)"
+        }
+
+        let info = PhotoEXIFInfo(
+            cameraModel: model,
+            lensModel: lens,
+            focalLength: focalText,
+            aperture: apertureText,
+            shutterSpeed: shutterText,
+            iso: isoText
+        )
+        return info.isEmpty ? nil : info
+    }
+}
+
 struct RAWPhotoMetadata: Sendable {
     let badgeText: String
     let cameraModel: String
@@ -224,14 +305,14 @@ actor RAWColorGradingEngine {
             }
             let working = downscaleForPreview(fullCI, maxSide: 1600)
             self.previewBaseImage = working
-            let photoMeta = imageMetadata(fileURL: fileURL)
+            let exifInfo = ImageIOEXIFReader.extract(from: fileURL)
             let sizeText = "\(Int(fullCI.extent.width))×\(Int(fullCI.extent.height))"
             let meta = RAWPhotoMetadata(
                 badgeText: ext.uppercased(),
-                cameraModel: photoMeta.model,
-                lensModel: "",
+                cameraModel: exifInfo?.cameraModel ?? "",
+                lensModel: exifInfo?.lensModel ?? "",
                 fullDimensions: fullCI.extent.size,
-                exifSummary: [sizeText, photoMeta.summary].filter { !$0.isEmpty }.joined(separator: "  "),
+                exifSummary: [sizeText, exifInfo?.spaceSeparatedLine ?? ""].filter { !$0.isEmpty }.joined(separator: "  "),
                 isLibRaw14Bit: false
             )
             guard let cg = ciContext.createCGImage(working, from: working.extent, format: .RGBA8, colorSpace: displayP3) else {
@@ -247,39 +328,6 @@ actor RAWColorGradingEngine {
         originalPreviewUIImage
     }
 
-    /// Reads camera model and shooting parameters from JPEG/HEIF files.
-    private func imageMetadata(fileURL: URL) -> (model: String, summary: String) {
-        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
-            return ("", "")
-        }
-        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
-        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any]
-
-        let model = (tiff?[kCGImagePropertyTIFFModel] as? String) ?? ""
-        var parts: [String] = []
-
-        if let focal = exif?[kCGImagePropertyExifFocalLength] as? Double, focal > 0 {
-            parts.append(String(format: "%.0fmm", focal))
-        }
-        if let fNumber = exif?[kCGImagePropertyExifFNumber] as? Double, fNumber > 0 {
-            parts.append(String(format: "f/%.1f", fNumber))
-        }
-        if let exposure = exif?[kCGImagePropertyExifExposureTime] as? Double, exposure > 0 {
-            if exposure < 1.0 {
-                parts.append("1/\(Int((1.0 / exposure).rounded()))s")
-            } else {
-                parts.append(String(format: "%.1fs", exposure))
-            }
-        }
-        if let isoValues = exif?[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber],
-           let iso = isoValues.first?.intValue, iso > 0 {
-            parts.append("ISO \(iso)")
-        }
-
-        return (model, parts.joined(separator: "  "))
-    }
-
     /// Renders interactive preview (~1600px) + 64-bin R/G/B histogram on GPU.
     func renderPreview(adjustments: RAWGradingAdjustments, lut: ParsedCubeLUT?) -> RAWRenderResult? {
         guard let base = previewBaseImage else { return nil }
@@ -287,8 +335,9 @@ actor RAWColorGradingEngine {
         guard let cg = ciContext.createCGImage(graded, from: graded.extent, format: .RGBA8, colorSpace: displayP3) else {
             return nil
         }
-        // Histogram the display-referred pixels so the graph matches the rendered image.
-        let displayImage = CIImage(cgImage: cg, options: [.colorSpace: displayP3])
+        // Histogram directly on display-referred pixels (NSNull colorSpace prevents CoreImage from
+        // re-linearizing into extendedLinearDisplayP3 and crushing shadows into bin 0).
+        let displayImage = CIImage(cgImage: cg, options: [.colorSpace: NSNull()])
         let hist = computeRGBHistogram(from: displayImage)
         return RAWRenderResult(previewImage: UIImage(cgImage: cg), histogram: hist)
     }
@@ -466,22 +515,19 @@ actor RAWColorGradingEngine {
             if let out = f.outputImage { img = out }
         }
 
-        // 3b. highlightAmount cannot brighten, so positive highlights lift the upper tones via a curve.
+        // 3b. highlightAmount cannot brighten, so positive highlights lift upper tones in perceptual sRGB gamma space.
         if a.highlights > 0.005 {
-            let lift = CGFloat(a.highlights) * 0.06
-            // Input pixels are linear; express the lift in display gamma so it matches what users see.
-            func liftedY(_ linear: CGFloat, _ amount: CGFloat) -> CGFloat {
-                let display = pow(Double(linear), 1.0 / 2.2) + Double(amount)
-                return CGFloat(min(0.98, pow(max(0, display), 2.2)))
+            let lift = CGFloat(a.highlights) * 0.09
+            img = applyInPerceptualGamma(img) { srgb in
+                let curve = CIFilter.toneCurve()
+                curve.inputImage = srgb
+                curve.point0 = CGPoint(x: 0.0, y: 0.0)
+                curve.point1 = CGPoint(x: 0.25, y: 0.25)
+                curve.point2 = CGPoint(x: 0.50, y: min(0.95, 0.50 + lift * 0.25))
+                curve.point3 = CGPoint(x: 0.75, y: min(0.98, 0.75 + lift))
+                curve.point4 = CGPoint(x: 1.0, y: 1.0)
+                return curve.outputImage ?? srgb
             }
-            let curve = CIFilter.toneCurve()
-            curve.inputImage = img
-            curve.point0 = CGPoint(x: 0.0, y: 0.0)
-            curve.point1 = CGPoint(x: 0.25, y: 0.25)
-            curve.point2 = CGPoint(x: 0.5, y: liftedY(0.5, lift * 0.35))
-            curve.point3 = CGPoint(x: 0.75, y: liftedY(0.75, lift))
-            curve.point4 = CGPoint(x: 1.0, y: 1.0)
-            if let out = curve.outputImage { img = out }
         }
 
         // 4. Contrast & Saturation
@@ -522,16 +568,18 @@ actor RAWColorGradingEngine {
             }
         }
 
-        // 7. Film Fade (lifted blacks via tone curve)
+        // 7. Film Fade (lifted blacks in perceptual sRGB gamma space so blacks lift smoothly instead of washing to 42% gray)
         if a.fade > 0.005 {
-            let f = CIFilter.toneCurve()
-            f.inputImage = img
-            f.point0 = CGPoint(x: 0.0, y: a.fade * 0.5)
-            f.point1 = CGPoint(x: 0.25, y: 0.25 + a.fade * 0.2)
-            f.point2 = CGPoint(x: 0.5, y: 0.5)
-            f.point3 = CGPoint(x: 0.75, y: 0.75)
-            f.point4 = CGPoint(x: 1.0, y: 1.0 - a.fade * 0.12)
-            if let out = f.outputImage { img = out }
+            img = applyInPerceptualGamma(img) { srgb in
+                let f = CIFilter.toneCurve()
+                f.inputImage = srgb
+                f.point0 = CGPoint(x: 0.0, y: a.fade * 0.45)
+                f.point1 = CGPoint(x: 0.25, y: 0.25 + a.fade * 0.16)
+                f.point2 = CGPoint(x: 0.5, y: 0.5)
+                f.point3 = CGPoint(x: 0.75, y: 0.75)
+                f.point4 = CGPoint(x: 1.0, y: 1.0 - a.fade * 0.10)
+                return f.outputImage ?? srgb
+            }
         }
 
         // 8. Sharpness
@@ -555,11 +603,23 @@ actor RAWColorGradingEngine {
         return img
     }
 
+    private func applyInPerceptualGamma(_ linearImage: CIImage, _ transform: (CIImage) -> CIImage) -> CIImage {
+        let toSRGB = CIFilter.linearToSRGBToneCurve()
+        toSRGB.inputImage = linearImage
+        guard let gammaImg = toSRGB.outputImage else { return linearImage }
+        let adjusted = transform(gammaImg)
+        let backToLinear = CIFilter.sRGBToneCurveToLinear()
+        backToLinear.inputImage = adjusted
+        return backToLinear.outputImage ?? linearImage
+    }
+
     private func computeRGBHistogram(from image: CIImage) -> RGBHistogramBins {
+        // Downsample to ~256px max side for fast, accurate histogram computation on GPU.
+        let histSource = downscaleForPreview(image, maxSide: 256)
         let bins = 64
         let histFilter = CIFilter.areaHistogram()
-        histFilter.inputImage = image
-        histFilter.extent = image.extent
+        histFilter.inputImage = histSource
+        histFilter.extent = histSource.extent
         histFilter.count = bins
         histFilter.scale = 1.0
         guard let histImg = histFilter.outputImage else { return .empty }
@@ -577,7 +637,7 @@ actor RAWColorGradingEngine {
         var red = [Float](repeating: 0, count: bins)
         var green = [Float](repeating: 0, count: bins)
         var blue = [Float](repeating: 0, count: bins)
-        var maxVal: Float = 1
+        var maxVal: Float = 0
         for i in 0..<bins {
             let r = raw[i * 4]
             let g = raw[i * 4 + 1]
@@ -587,10 +647,11 @@ actor RAWColorGradingEngine {
             blue[i] = b
             maxVal = max(maxVal, max(max(r, g), b))
         }
+        let denom = max(maxVal, 1e-6)
         return RGBHistogramBins(
-            red: red.map { $0 / maxVal },
-            green: green.map { $0 / maxVal },
-            blue: blue.map { $0 / maxVal }
+            red: red.map { $0 / denom },
+            green: green.map { $0 / denom },
+            blue: blue.map { $0 / denom }
         )
     }
 }

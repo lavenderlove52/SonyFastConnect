@@ -101,11 +101,12 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
         // answer JSON-RPC but only with browsing endpoints, so endpoint presence alone is
         // not enough to call it remote control.
         let remoteAPIs: Set<String> = ["actTakePicture", "actHalfPressShutter", "startLiveview", "startRecMode"]
-        let hasRemoteControlAPI = availableAPIs.isEmpty || !availableAPIs.isDisjoint(with: remoteAPIs)
+        let hasRemoteControlAPI = !availableAPIs.isDisjoint(with: remoteAPIs)
+        let hasTransferService = (avContentEndpoint != nil || contentDirectoryControlURL != nil)
         let accessMode: CameraAccessMode
-        if cameraEndpoint != nil && hasRemoteControlAPI {
+        if cameraEndpoint != nil && (hasRemoteControlAPI || (availableAPIs.isEmpty && !hasTransferService)) {
             accessMode = .remoteControl
-        } else if avContentEndpoint != nil || contentDirectoryURL != nil {
+        } else if hasTransferService {
             accessMode = .transferOnly
         } else {
             accessMode = .unknown
@@ -812,7 +813,7 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
         // A JSON-RPC error reply (for example "Not Available Now") is not proof that the
         // camera service supports remote control. Require the advertised API list to include
         // a remote-shooting method; an empty/unknown shape keeps the legacy behavior.
-        guard let list = result.first as? [String], !list.isEmpty else { return true }
+        guard let list = result.first as? [String], !list.isEmpty else { return false }
         let remoteAPIs: Set<String> = ["actTakePicture", "actHalfPressShutter", "startLiveview", "startRecMode"]
         return !Set(list).isDisjoint(with: remoteAPIs)
     }

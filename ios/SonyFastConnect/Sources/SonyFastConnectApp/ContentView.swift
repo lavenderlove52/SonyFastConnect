@@ -126,8 +126,11 @@ public struct ContentView: View {
                 didBackground = true
             case .active:
                 // Only after a real background trip (not permission sheets / Control Center `.inactive`).
-                guard didBackground, let client = activeClient else { return }
+                let wasBackgrounded = didBackground
                 didBackground = false
+                guard wasBackgrounded, let client = activeClient else { return }
+                // Transfer-only mode (Send to Smartphone) does not expose shooting properties.
+                guard deviceSummary?.accessMode != .transferOnly else { return }
                 Task {
                     do {
                         _ = try await client.fetchProperties()

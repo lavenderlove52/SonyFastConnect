@@ -46,7 +46,7 @@ struct LivePhotoStudioView: View {
     let onClose: () -> Void
 
     @State private var exporter = LivePhotoExporter()
-    @StateObject private var lutStore = LUTLibraryStore()
+    @ObservedObject private var lutStore = LUTLibraryStore.shared
 
     @State private var layoutMode: LivePhotoLayoutMode = .threePanelVertical
     @State private var borderStyle: LivePhotoBorderStyle = .cinemaBlack
@@ -114,8 +114,15 @@ struct LivePhotoStudioView: View {
         .onChange(of: layoutMode) { _, _ in schedulePreview() }
         .onChange(of: borderStyle) { _, _ in schedulePreview() }
         .onChange(of: resolutionPreset) { _, _ in schedulePreview() }
-        .onChange(of: durationSeconds) { _, _ in schedulePreview() }
-        .onChange(of: coverRatio) { _, _ in schedulePreview() }
+        .onChange(of: durationSeconds) { _, newDuration in
+            for i in slots.indices where slots[i].url != nil {
+                let maxS = max(0, slots[i].totalDuration - newDuration)
+                if slots[i].startSeconds > maxS {
+                    slots[i].startSeconds = maxS
+                }
+            }
+            schedulePreview()
+        }
         .onChange(of: selectedLook) { _, _ in schedulePreview() }
         .onChange(of: slots) { _, _ in schedulePreview() }
         .fileImporter(
@@ -147,24 +154,32 @@ struct LivePhotoStudioView: View {
                     initialCoverRatio: coverRatio,
                     onApply: { start, cover in
                         let idx = min(activeSlotIndex, slots.count - 1)
+                        let startChanged = abs(slots[idx].startSeconds - start) > 0.005
                         slots[idx].startSeconds = start
                         coverRatio = cover
                         showFramePicker = false
-                        schedulePreview()
+                        if startChanged {
+                            schedulePreview()
+                        }
                     },
                     onClose: { showFramePicker = false }
                 )
+                .presentationBackground(Color.black)
             }
         }
         .onDisappear {
             previewPlayer?.pause()
-            previewPlayer = nil
-            previewTask?.cancel()
-            isRenderingPreview = false
-            removePreviewMovie()
+            if !showFramePicker {
+                previewPlayer = nil
+                previewTask?.cancel()
+                isRenderingPreview = false
+                removePreviewMovie()
+            }
         }
         .onAppear {
-            if buildRequest() != nil {
+            if let existing = previewPlayer {
+                existing.play()
+            } else if buildRequest() != nil {
                 schedulePreview()
             }
         }
@@ -438,6 +453,7 @@ struct LivePhotoStudioView: View {
 
                 if activeSlot.url != nil {
                     Button {
+                        previewPlayer?.pause()
                         showFramePicker = true
                     } label: {
                         Label("精细选帧（逐帧选起点 / 封面）", systemImage: "film")
@@ -796,6 +812,7 @@ struct LivePhotoStudioView: View {
                 }
                 let player = AVPlayer(url: movieURL)
                 player.isMuted = true
+                self.previewPlayer?.pause()
                 self.previewPlayer = player
                 self.previewImage = nil
                 self.replacePreviewMovie(with: movieURL)
@@ -806,6 +823,9 @@ struct LivePhotoStudioView: View {
                 guard !Task.isCancelled else { return }
                 let fallback = try? await exporter.renderPreviewComposite(request: req)
                 guard !Task.isCancelled else { return }
+                self.previewPlayer?.pause()
+                self.previewPlayer = nil
+                self.removePreviewMovie()
                 self.previewImage = fallback
                 self.isRenderingPreview = false
                 if fallback == nil {
@@ -838,7 +858,11 @@ struct LivePhotoStudioView: View {
         exportProgress = 0.02
         defer {
             isExporting = false
-            schedulePreview()
+            if previewPlayer == nil && previewImage == nil {
+                schedulePreview()
+            } else {
+                previewPlayer?.play()
+            }
         }
 
         do {

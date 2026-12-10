@@ -18,7 +18,7 @@ struct VideoFramePickerView: View {
     @State private var totalDuration: Double
     @State private var cursorSeconds: Double
     @State private var pendingStart: Double
-    @State private var pendingCoverRatio: Double
+    @State private var pendingCoverSeconds: Double
     @State private var frameRate: Double = 30
     @State private var isPlaying = false
     @State private var timeObserver: Any?
@@ -39,10 +39,11 @@ struct VideoFramePickerView: View {
         self.onClose = onClose
         self.initialStart = initialStart
         self.initialCoverRatio = initialCoverRatio
-        _totalDuration = State(initialValue: max(totalDuration, 0.1))
+        let safeTotal = max(totalDuration, 0.1)
+        _totalDuration = State(initialValue: safeTotal)
         _cursorSeconds = State(initialValue: initialStart)
         _pendingStart = State(initialValue: initialStart)
-        _pendingCoverRatio = State(initialValue: initialCoverRatio)
+        _pendingCoverSeconds = State(initialValue: min(safeTotal, initialStart + liveDuration * initialCoverRatio))
     }
 
     private var maxStart: Double {
@@ -50,24 +51,34 @@ struct VideoFramePickerView: View {
     }
 
     private var pendingCoverTime: Double {
-        pendingStart + liveDuration * pendingCoverRatio
+        min(max(pendingStart, pendingCoverSeconds), pendingStart + liveDuration)
+    }
+
+    private var pendingCoverRatio: Double {
+        guard liveDuration > 0 else { return initialCoverRatio }
+        return min(max(0, (pendingCoverTime - pendingStart) / liveDuration), 1)
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 0) {
-                topBar
-                playerArea
-                controlDeck
-            }
+        VStack(spacing: 0) {
+            topBar
+            playerArea
+            controlDeck
         }
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .task { await setupPlayer() }
         .onAppear(perform: addTimeObserver)
         .onDisappear {
             removeTimeObserver()
             player.pause()
+            isPlaying = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+            if let finishedItem = note.object as? AVPlayerItem, finishedItem === player.currentItem {
+                isPlaying = false
+                player.pause()
+            }
         }
     }
 
@@ -184,9 +195,15 @@ struct VideoFramePickerView: View {
                     get: { cursorSeconds },
                     set: { seek(to: $0, tolerance: CMTime(seconds: 0.15, preferredTimescale: 600)) }
                 ),
-                in: 0...max(0.1, totalDuration)
+                in: 0...max(0.1, totalDuration),
+                onEditingChanged: { editing in
+                    if !editing {
+                        seek(to: cursorSeconds, tolerance: .zero)
+                    }
+                }
             )
             .tint(.white)
+            .disabled(loadError != nil)
             .padding(.horizontal, 14)
 
             HStack(spacing: 10) {
@@ -244,7 +261,7 @@ struct VideoFramePickerView: View {
         if liveDuration > 0 {
             coverRatio = min(max(0, (pendingCoverTime - start) / liveDuration), 1)
         } else {
-            coverRatio = pendingCoverRatio
+            coverRatio = initialCoverRatio
         }
         player.pause()
         onApply(start, coverRatio)
@@ -255,9 +272,7 @@ struct VideoFramePickerView: View {
     }
 
     private func setCoverAtCursor() {
-        guard liveDuration > 0 else { return }
-        let ratio = (cursorSeconds - pendingStart) / liveDuration
-        pendingCoverRatio = min(max(0, ratio), 1)
+        pendingCoverSeconds = min(max(pendingStart, cursorSeconds), pendingStart + liveDuration)
     }
 
     private func stepFrames(_ frames: Int) {
@@ -281,8 +296,10 @@ struct VideoFramePickerView: View {
             player.pause()
             isPlaying = false
         } else {
+            let startPos = cursorSeconds >= max(0, totalDuration - 0.05) ? 0 : cursorSeconds
+            cursorSeconds = startPos
             player.seek(
-                to: CMTime(seconds: cursorSeconds, preferredTimescale: 600),
+                to: CMTime(seconds: startPos, preferredTimescale: 600),
                 toleranceBefore: .zero,
                 toleranceAfter: .zero
             )
@@ -298,37 +315,49 @@ struct VideoFramePickerView: View {
         let asset = AVURLAsset(url: videoURL)
         do {
             let duration = try await asset.load(.duration).seconds
-            if duration > 0.05 {
+            if duration.isFinite && duration > 0.05 {
                 totalDuration = duration
             }
             if let track = try await asset.loadTracks(withMediaType: .video).first {
                 let rate = try await track.load(.nominalFrameRate)
-                if rate > 1 {
+                if rate.isFinite && rate > 1 {
                     frameRate = Double(rate)
                 }
             }
         } catch {
             loadError = "无法读取视频：\(error.localizedDescription)"
+            return
         }
+        guard !Task.isCancelled else { return }
         let item = AVPlayerItem(asset: asset)
         player.replaceCurrentItem(with: item)
         player.isMuted = true
         // A seek issued before the item is ready can be dropped.
         var waited = 0
-        while item.status != .readyToPlay && waited < 40 {
+        while item.status == .unknown && waited < 40 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 50_000_000)
             waited += 1
+        }
+        guard !Task.isCancelled else { return }
+        if item.status == .failed {
+            loadError = "视频加载失败：\(item.error?.localizedDescription ?? "未知错误")"
+            return
         }
         seek(to: min(initialStart, maxStart))
     }
 
     private func addTimeObserver() {
+        removeTimeObserver()
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.03, preferredTimescale: 600),
             queue: .main
         ) { time in
-            guard isPlaying else { return }
-            cursorSeconds = time.seconds
+            let secs = time.seconds
+            guard secs.isFinite else { return }
+            Task { @MainActor in
+                guard isPlaying else { return }
+                cursorSeconds = min(max(0, secs), totalDuration)
+            }
         }
     }
 

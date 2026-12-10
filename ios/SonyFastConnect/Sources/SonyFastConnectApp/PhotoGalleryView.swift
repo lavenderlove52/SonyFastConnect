@@ -67,6 +67,8 @@ struct PhotoGalleryView: View {
 
     // ARW / Photo Color Grading Studio
     @State private var rawEditorSource: RAWEditorSource?
+    // Parsed EXIF per media uniqueKey (extracted from screennail or downloaded original)
+    @State private var exifByKey: [String: PhotoEXIFInfo] = [:]
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 3),
@@ -452,6 +454,7 @@ struct PhotoGalleryView: View {
                         initialIndex: startIndex,
                         cache: cache,
                         cacheRevision: cacheRevision,
+                        exifByKey: exifByKey,
                         downloadingItemKey: downloadingItemKey,
                         toastMessage: toastMessage,
                         importedStore: importedStore,
@@ -487,6 +490,7 @@ struct PhotoGalleryView: View {
                 if isDisconnected {
                     batchManager.cancel()
                     cache.clearAll()
+                    exifByKey.removeAll()
                     loadingKeys.removeAll()
                     selectedKeys.removeAll()
                     isSelecting = false
@@ -687,8 +691,8 @@ struct PhotoGalleryView: View {
     // MARK: - Date Jump & Drag Select
 
     private func jumpToDate(_ day: String, in items: [CameraMediaItem]) {
-        if let index = items.firstIndex(where: { dayKey(for: $0) == day }) {
-            visibleLimit = max(visibleLimit, index + 1)
+        if let lastIndex = items.lastIndex(where: { dayKey(for: $0) == day }) {
+            visibleLimit = max(visibleLimit, lastIndex + 1)
         }
         pendingJumpDay = day
     }
@@ -698,6 +702,9 @@ struct PhotoGalleryView: View {
             .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.gallerySpace)))
             .onChanged { value in
                 switch value {
+                case .first(true):
+                    // Reset any stale coordinate from a previously cancelled gesture.
+                    frameBook.lastPoint = nil
                 case .second(true, let drag):
                     if !isDragSelecting {
                         isDragSelecting = true
@@ -770,7 +777,8 @@ struct PhotoGalleryView: View {
             let items = try await client.listContents(slot: slot)
             guard UInt32(selectedSlotFilter) == slot else { return }
             mediaItems = items
-            // 照片库扫描在后台进行，不阻塞列表刷新；并发扫描由 buildIndex 合并。
+            exifByKey.removeAll()
+            // 照片库扫描在后台进行，按拍摄日期区间 SQLite 谓词过滤（<5ms）。
             Task { await refreshLibraryIndex() }
         } catch {
             showToast("读取卡槽失败：\(error.localizedDescription)")
@@ -782,7 +790,7 @@ struct PhotoGalleryView: View {
     @MainActor
     private func refreshLibraryIndex() async {
         guard PhotoLibraryImporter.hasReadAccess() else { return }
-        libraryIndex = await PhotoLibraryImporter.buildIndex()
+        libraryIndex = await PhotoLibraryImporter.buildIndex(for: mediaItems)
     }
 
     @MainActor
@@ -801,6 +809,10 @@ struct PhotoGalleryView: View {
         do {
             let raw = try await client.fetchScreennail(item: item)
             guard !raw.isEmpty, !Task.isCancelled else { return }
+            // Extract EXIF on first screennail fetch (zero extra network round-trips when opening viewer).
+            if exifByKey[key] == nil, let exif = ImageIOEXIFReader.extract(from: raw) {
+                exifByKey[key] = exif
+            }
             if requireFull {
                 if let full = await BoundedImageCache.decodeOffMain(data: raw, maxPixelSize: 1620) {
                     cache.storeFull(full, for: key)
@@ -864,9 +876,12 @@ struct PhotoGalleryView: View {
         showToast("正在下载 \(item.displayFileName)...")
         do {
             _ = try await client.downloadOriginal(item: item, destinationURL: tempURL)
+            if exifByKey[item.uniqueKey] == nil, let exif = ImageIOEXIFReader.extract(from: tempURL) {
+                exifByKey[item.uniqueKey] = exif
+            }
 
             let gpsLocation = writePhoneGPS ? locationProvider.latestLocation : nil
-            let album = access.canReadLibrary ? await PhotoLibraryImporter.ensureAlbum() : nil
+            let album = access.canManageAlbums ? await PhotoLibraryImporter.ensureAlbum() : nil
             try await PhotoLibraryImporter.save(
                 fileURL: tempURL,
                 item: item,
@@ -887,8 +902,10 @@ struct PhotoGalleryView: View {
 private struct SwipePhotoViewer: View {
     let items: [CameraMediaItem]
     @State private var currentIndex: Int
+    @State private var showEXIFDetail: Bool = false
     let cache: BoundedImageCache
     let cacheRevision: Int
+    let exifByKey: [String: PhotoEXIFInfo]
     let downloadingItemKey: String?
     let toastMessage: String?
     @ObservedObject var importedStore: ImportedIndexStore
@@ -902,6 +919,7 @@ private struct SwipePhotoViewer: View {
         initialIndex: Int,
         cache: BoundedImageCache,
         cacheRevision: Int,
+        exifByKey: [String: PhotoEXIFInfo],
         downloadingItemKey: String?,
         toastMessage: String?,
         importedStore: ImportedIndexStore,
@@ -914,6 +932,7 @@ private struct SwipePhotoViewer: View {
         self._currentIndex = State(initialValue: initialIndex)
         self.cache = cache
         self.cacheRevision = cacheRevision
+        self.exifByKey = exifByKey
         self.downloadingItemKey = downloadingItemKey
         self.toastMessage = toastMessage
         self.importedStore = importedStore
@@ -989,7 +1008,43 @@ private struct SwipePhotoViewer: View {
                 Spacer()
 
                 if let item = currentItem {
+                    let exif = exifByKey[item.uniqueKey]
                     VStack(spacing: 8) {
+                        if let exif, !exif.compactLine.isEmpty {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showEXIFDetail.toggle()
+                                }
+                            } label: {
+                                VStack(spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(exif.compactLine)
+                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.9))
+                                        Image(systemName: showEXIFDetail ? "chevron.down" : "info.circle")
+                                            .font(.caption2)
+                                            .foregroundStyle(.white.opacity(0.6))
+                                    }
+                                    if showEXIFDetail {
+                                        let details = [exif.cameraModel, exif.lensModel].filter { !$0.isEmpty }.joined(separator: " • ")
+                                        if !details.isEmpty {
+                                            Text(details)
+                                                .font(.caption2)
+                                                .foregroundStyle(.white.opacity(0.7))
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(.white.opacity(0.10))
+                                .clipShape(Capsule())
+                            }
+                        } else if !item.isVideo && cache.fullImage(for: item.uniqueKey) != nil {
+                            Text("EXIF 暂不可用（预览图未含参数，下载原图后显示）")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+
                         if let toast = toastMessage {
                             Text(toast)
                                 .font(.caption)

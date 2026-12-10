@@ -13,11 +13,13 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
     private var eventLoopTask: Task<Void, Never>?
     private var nextTransactionID: UInt32 = 1
     private var sessionOpen = false
+    private var transportFailed = false
 
     // Strict FIFO lock preventing Swift actor reentrancy from interleaving PTP/IP packets on commandTransport.
     private var commandBusy = false
     private var commandWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private var controlSequenceBusy = false
+    private var activeDownloadPaths: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     private static let maxCommandFrameLength: UInt32 = 16 * 1024 * 1024
     private static let maxEventFrameLength: UInt32 = 1 * 1024 * 1024
@@ -72,11 +74,13 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
 
     public func connect(config: CameraConnectionConfig) async throws -> CameraDeviceSummary {
         await disconnect()
+        transportFailed = false
 
         do {
             return try await performConnect(config: config)
         } catch {
             await disconnect()
+        transportFailed = false
             throw error
         }
     }
@@ -277,6 +281,26 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         )
     }
 
+    private func acquireDownloadSlot(for path: String) async {
+        if activeDownloadPaths[path] != nil {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                activeDownloadPaths[path, default: []].append(continuation)
+            }
+        } else {
+            activeDownloadPaths[path] = []
+        }
+    }
+
+    private func releaseDownloadSlot(for path: String) {
+        if var waiters = activeDownloadPaths[path], !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            activeDownloadPaths[path] = waiters
+            next.resume()
+        } else {
+            activeDownloadPaths.removeValue(forKey: path)
+        }
+    }
+
     private func downloadFile(
         item: CameraMediaItem,
         destinationURL: URL,
@@ -289,6 +313,14 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
             throw PTPIPError.malformedPayload("Cannot download zero-byte media item")
         }
 
+        // Serialize concurrent/reentrant downloads to the same path so a cancelling chunk can never
+        // interleave writes with a fresh retry on the same `.part` file.
+        let pathKey = destinationURL.standardizedFileURL.path
+        await acquireDownloadSlot(for: pathKey)
+        defer { releaseDownloadSlot(for: pathKey) }
+
+        try Task.checkCancellation()
+
         // Trust the actual file size over the caller-provided hint.
         var effectiveStart: UInt64 = 0
         if startOffset > 0,
@@ -298,7 +330,12 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
             effectiveStart = size
         }
         if effectiveStart >= item.sizeBytes {
-            return "" // Nothing left to transfer.
+            if validateJPEGSignature && !Self.verifyOnDiskJPEGSignature(at: destinationURL) {
+                try? FileManager.default.removeItem(at: destinationURL)
+                effectiveStart = 0
+            } else {
+                return "" // Nothing left to transfer.
+            }
         }
 
         let chunkSize: UInt32 = 4 * 1024 * 1024
@@ -318,9 +355,10 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
             _ = try handle.seekToEnd()
         }
         var succeeded = false
+        var removeCorruptFile = false
         defer {
             try? handle.close()
-            if !succeeded && !keepPartialOnFailure {
+            if !succeeded && (!keepPartialOnFailure || removeCorruptFile) {
                 try? FileManager.default.removeItem(at: destinationURL)
             }
         }
@@ -369,10 +407,19 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         }
 
         guard offset == item.sizeBytes else {
+            removeCorruptFile = true
             throw PTPIPError.malformedPayload("Downloaded \(offset) bytes, expected \(item.sizeBytes)")
         }
-        if validateJPEGSignature && isFreshStart {
-            guard firstTwoBytes == Data([0xFF, 0xD8]) && lastTwoBytes == Data([0xFF, 0xD9]) else {
+        if validateJPEGSignature {
+            let valid: Bool
+            if isFreshStart {
+                valid = (firstTwoBytes == Data([0xFF, 0xD8]) && lastTwoBytes == Data([0xFF, 0xD9]))
+            } else {
+                try? handle.synchronize()
+                valid = Self.verifyOnDiskJPEGSignature(at: destinationURL)
+            }
+            guard valid else {
+                removeCorruptFile = true
                 throw PTPIPError.malformedPayload("JPEG SOI/EOI signature validation failed")
             }
         }
@@ -381,6 +428,17 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         guard isFreshStart else { return "" }
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func verifyOnDiskJPEGSignature(at url: URL) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        guard let head = try? fh.read(upToCount: 2), head == Data([0xFF, 0xD8]) else { return false }
+        let end = (try? fh.seekToEnd()) ?? 0
+        guard end >= 4 else { return false }
+        try? fh.seek(toOffset: end - 2)
+        guard let tail = try? fh.read(upToCount: 2), tail == Data([0xFF, 0xD9]) else { return false }
+        return true
     }
 
     /// Fetches a compact thumbnail (type 1) via Sony 0x923E.
@@ -834,7 +892,7 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         try await acquireCommandLock()
         defer { releaseCommandLock() }
 
-        guard let cmd = commandTransport else {
+        guard !transportFailed, let cmd = commandTransport else {
             throw PTPIPError.notConnected
         }
         let txID = nextTransactionID
@@ -869,12 +927,14 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
             switch ptpErr {
             case .transportClosed, .invalidPacketLength, .unexpectedPacketType:
                 sessionOpen = false
+                transportFailed = true
             default:
                 break
             }
             throw ptpErr
         } catch {
             sessionOpen = false
+            transportFailed = true
             throw error
         }
     }
@@ -886,7 +946,7 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         try await acquireCommandLock()
         defer { releaseCommandLock() }
 
-        guard let cmd = commandTransport else {
+        guard !transportFailed, let cmd = commandTransport else {
             throw PTPIPError.notConnected
         }
         let txID = nextTransactionID

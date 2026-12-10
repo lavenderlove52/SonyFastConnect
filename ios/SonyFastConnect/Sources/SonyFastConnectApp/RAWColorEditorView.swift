@@ -48,6 +48,7 @@ struct RAWColorEditorView: View {
     let onClose: () -> Void
 
     @State private var engine = RAWColorGradingEngine()
+    @ObservedObject private var lutStore = LUTLibraryStore.shared
     @State private var metadata: RAWPhotoMetadata?
     @State private var previewImage: UIImage?
     @State private var originalImage: UIImage?
@@ -56,6 +57,7 @@ struct RAWColorEditorView: View {
     @State private var adjustments: RAWGradingAdjustments = .neutral
     @State private var activePreset: RAWColorPreset = .original
     @State private var activeLUT: ParsedCubeLUT?
+    @State private var activeLUTID: String?
     @State private var selectedTab: EditorTab = .presets
     @State private var showHistogram: Bool = true
     @State private var isComparingOriginal: Bool = false
@@ -65,11 +67,15 @@ struct RAWColorEditorView: View {
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
     @State private var compareDelayTask: Task<Void, Never>?
+    @GestureState private var isPinching: Bool = false
+    @GestureState private var isCanvasDragging: Bool = false
+    @State private var panStartTranslation: CGSize?
 
     @State private var loadingStage: String? = "正在准备图像..."
     @State private var errorMessage: String?
     @State private var isExporting: Bool = false
     @State private var toastText: String?
+    @State private var toastToken: UUID = UUID()
     @State private var showLUTImporter: Bool = false
     @State private var renderTask: Task<Void, Never>?
 
@@ -185,6 +191,16 @@ struct RAWColorEditorView: View {
         .onChange(of: activeLUT) { _, _ in
             scheduleRender()
         }
+        .onChange(of: isCanvasDragging) { _, dragging in
+            if !dragging {
+                panStartTranslation = nil
+                cancelCompareHold()
+            }
+        }
+        .onDisappear {
+            cancelCompareHold()
+            renderTask?.cancel()
+        }
         .fileImporter(
             isPresented: $showLUTImporter,
             allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data],
@@ -194,9 +210,19 @@ struct RAWColorEditorView: View {
             case .success(let urls):
                 guard let url = urls.first else { return }
                 do {
-                    let lut = try ParsedCubeLUT.parse(from: url)
-                    activeLUT = lut
-                    showToast("已加载 LUT：\(lut.name) (\(lut.dimension)³)")
+                    let stored = try lutStore.importLUT(from: url)
+                    Task {
+                        do {
+                            let lut = try await Task.detached(priority: .userInitiated) {
+                                try ParsedCubeLUT.parse(from: stored.fileURL)
+                            }.value
+                            activeLUTID = stored.id
+                            activeLUT = lut
+                            showToast("已导入并保存 LUT：\(stored.name) (\(lut.dimension)³)")
+                        } catch {
+                            showToast(error.localizedDescription)
+                        }
+                    }
                 } catch {
                     showToast(error.localizedDescription)
                 }
@@ -312,23 +338,40 @@ struct RAWColorEditorView: View {
 
     private func panOrCompareGesture(fitted: CGSize, container: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 0)
+            .updating($isCanvasDragging) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
+                guard !isPinching else {
+                    cancelCompareHold()
+                    panStartTranslation = nil
+                    return
+                }
                 if zoomScale > 1.005 {
                     cancelCompareHold()
+                    let anchor = panStartTranslation ?? value.translation
+                    if panStartTranslation == nil {
+                        panStartTranslation = value.translation
+                    }
+                    let dx = value.translation.width - anchor.width
+                    let dy = value.translation.height - anchor.height
                     panOffset = clampedPanOffset(
-                        CGSize(
-                            width: lastPanOffset.width + value.translation.width,
-                            height: lastPanOffset.height + value.translation.height
-                        ),
+                        CGSize(width: lastPanOffset.width + dx, height: lastPanOffset.height + dy),
                         fitted: fitted,
                         container: container,
                         scale: zoomScale
                     )
                 } else {
-                    beginCompareAfterHold()
+                    let dist = hypot(value.translation.width, value.translation.height)
+                    if dist > 10 {
+                        cancelCompareHold()
+                    } else {
+                        beginCompareAfterHold()
+                    }
                 }
             }
             .onEnded { _ in
+                panStartTranslation = nil
                 if zoomScale > 1.005 {
                     lastPanOffset = panOffset
                 } else {
@@ -342,7 +385,7 @@ struct RAWColorEditorView: View {
         guard compareDelayTask == nil, !isComparingOriginal else { return }
         compareDelayTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isCanvasDragging, !isPinching else { return }
             isComparingOriginal = true
             compareDelayTask = nil
         }
@@ -358,11 +401,19 @@ struct RAWColorEditorView: View {
 
     private func zoomGesture(fitted: CGSize, container: CGSize) -> some Gesture {
         MagnifyGesture()
+            .updating($isPinching) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 cancelCompareHold()
+                if panStartTranslation != nil {
+                    lastPanOffset = panOffset
+                    panStartTranslation = nil
+                }
                 zoomScale = min(max(lastZoomScale * value.magnification, 1), 6)
             }
             .onEnded { _ in
+                panStartTranslation = nil
                 lastZoomScale = zoomScale
                 if zoomScale <= 1.005 {
                     zoomScale = 1
@@ -486,6 +537,7 @@ struct RAWColorEditorView: View {
                     if activeLUT != nil {
                         Button("清除") {
                             activeLUT = nil
+                            activeLUTID = nil
                         }
                         .font(.caption)
                         .foregroundStyle(.red)
@@ -499,6 +551,38 @@ struct RAWColorEditorView: View {
                 }
                 .padding(.horizontal, 14)
 
+                if !lutStore.savedLUTs.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(lutStore.savedLUTs) { item in
+                                let isSelected = activeLUTID == item.id
+                                Button {
+                                    Task {
+                                        do {
+                                            let parsed = try await Task.detached(priority: .userInitiated) {
+                                                try ParsedCubeLUT.parse(from: item.fileURL)
+                                            }.value
+                                            activeLUTID = item.id
+                                            activeLUT = parsed
+                                        } catch {
+                                            showToast("加载 LUT 失败：\(error.localizedDescription)")
+                                        }
+                                    }
+                                } label: {
+                                    Text(item.name)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(isSelected ? .black : .white.opacity(0.88))
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(isSelected ? Color.white : AppleTheme.studioChip)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                }
+
                 if activeLUT != nil {
                     gradingSlider(
                         title: "LUT 强度",
@@ -506,8 +590,8 @@ struct RAWColorEditorView: View {
                         range: 0...1,
                         display: "\(Int(adjustments.lutIntensity * 100))%"
                     )
-                } else {
-                    Text("支持从「文件」App 导入任意索尼 / 电影级 3D .cube LUT，并在 14-bit RAW 线性空间实时套用。")
+                } else if lutStore.savedLUTs.isEmpty {
+                    Text("支持从「文件」App 导入任意索尼 / 电影级 3D .cube LUT，导入后自动永久保存在本机 LUT 库。")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.55))
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -670,16 +754,22 @@ struct RAWColorEditorView: View {
                 // Copy into temp cache so LibRaw C FILE* can read even after security scope ends
                 let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("sfc-raw-cache", isDirectory: true)
                 try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-                let cached = cacheDir.appendingPathComponent(url.lastPathComponent)
-                if !FileManager.default.fileExists(atPath: cached.path) {
-                    try FileManager.default.copyItem(at: url, to: cached)
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let uniqueName = size > 0 ? "\(size)_\(url.lastPathComponent)" : url.lastPathComponent
+                let cached = cacheDir.appendingPathComponent(uniqueName)
+                if url.standardizedFileURL != cached.standardizedFileURL {
+                    if !FileManager.default.fileExists(atPath: cached.path) {
+                        try FileManager.default.copyItem(at: url, to: cached)
+                    }
+                    localURL = cached
+                } else {
+                    localURL = url
                 }
-                localURL = cached
 
             case .cameraItem(let item, let client):
                 let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("sfc-raw-cache", isDirectory: true)
                 try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-                let safeName = "\(item.slot)_\(item.displayFileName)"
+                let safeName = "\(item.slot)_\(item.sizeBytes)_\(item.displayFileName)"
                 let cached = cacheDir.appendingPathComponent(safeName)
                 if !FileManager.default.fileExists(atPath: cached.path) {
                     loadingStage = "正在从相机下载 \(item.displayFileName)（\(item.formattedSize)）..."
@@ -714,6 +804,8 @@ struct RAWColorEditorView: View {
         let adj = adjustments
         let lut = activeLUT
         renderTask = Task {
+            // Coalesce rapid slider drags so the GPU actor doesn't queue back-to-back renders.
+            try? await Task.sleep(nanoseconds: 24_000_000)
             guard !Task.isCancelled else { return }
             if let result = await engine.renderPreview(adjustments: adj, lut: lut), !Task.isCancelled {
                 self.previewImage = result.previewImage
@@ -754,10 +846,12 @@ struct RAWColorEditorView: View {
 
     @MainActor
     private func showToast(_ text: String) {
+        let token = UUID()
+        toastToken = token
         withAnimation { toastText = text }
         Task {
             try? await Task.sleep(nanoseconds: 2_800_000_000)
-            if toastText == text {
+            if toastToken == token {
                 withAnimation { toastText = nil }
             }
         }

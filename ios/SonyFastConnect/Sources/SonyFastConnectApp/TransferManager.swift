@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import Foundation
+import UIKit
 import CoreLocation
 import SonyProtocolCore
 
@@ -54,8 +55,10 @@ final class ImportedIndexStore: ObservableObject {
         }
     }
 
+    /// Stable dedupe key that does not depend on volatile list-order `id`/`fileID` (needed for ScalarWebAPI α6400).
     static func dedupKey(for item: CameraMediaItem) -> String {
-        "\(item.slot)-\(item.id)-\(item.fileID)-\(item.sizeBytes)-\(item.displayFileName)"
+        let ts = item.createdAt.map { Int($0.timeIntervalSince1970) } ?? 0
+        return "\(item.slot)-\(item.sizeBytes)-\(ts)-\(item.displayFileName.lowercased())"
     }
 
     private func load() {
@@ -119,10 +122,10 @@ final class BatchTransferManager: ObservableObject {
         let safetyMargin: UInt64 = 500 * 1024 * 1024
         let homeURL = URL(fileURLWithPath: NSHomeDirectory())
         let values = try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        let available = UInt64(max(0, values?.volumeAvailableCapacityForImportantUsage ?? 0))
-        if available == 0 {
+        guard let rawAvailable = values?.volumeAvailableCapacityForImportantUsage else {
             return (true, 0) // Could not query; do not block spuriously
         }
+        let available = UInt64(max(0, rawAvailable))
         return (available >= requiredBytes + safetyMargin, available)
     }
 
@@ -209,25 +212,6 @@ final class BatchTransferManager: ObservableObject {
         Self.pruneStalePartials()
         batchID = UUID()
 
-        var totalBytes: UInt64 = 0
-        var largestRemaining: UInt64 = 0
-        for item in items {
-            if skipAlreadyImported && indexStore.isImported(item) { continue }
-            let resume = Self.partialSize(for: Self.partialURL(for: item))
-            let remaining = item.sizeBytes > resume ? item.sizeBytes - resume : 0
-            totalBytes += remaining
-            largestRemaining = max(largestRemaining, remaining)
-        }
-        // Photos import may need a temporary second copy when the hard-link fallback runs.
-        totalBytes += largestRemaining
-        let disk = Self.checkAvailableDiskSpace(requiredBytes: totalBytes)
-        if !disk.ok {
-            let needStr = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
-            let availStr = ByteCountFormatter.string(fromByteCount: Int64(disk.availableBytes), countStyle: .file)
-            statusBanner = "手机剩余空间不足（需 \(needStr) + 500MB 余量，当前可用 \(availStr)）"
-            return
-        }
-
         queue = items.map { TransferQueueItem(media: $0, state: .pending) }
         executeQueue(
             client: client,
@@ -307,11 +291,48 @@ final class BatchTransferManager: ObservableObject {
             var libraryIndex: PhotoLibraryIndex?
             if checkLibraryDedup && access.canReadLibrary {
                 statusBanner = "正在检查照片库中已存在的文件..."
-                libraryIndex = await PhotoLibraryImporter.buildIndex()
+                libraryIndex = await PhotoLibraryImporter.buildIndex(for: queue.map(\.media))
                 guard myBatch == batchID else { return }
             }
-            // 只有读写权限才能创建/加入本 App 相册；仅有 addOnly 时退回系统「最近项目」。
-            let appAlbum = access.canReadLibrary ? await PhotoLibraryImporter.ensureAlbum() : nil
+
+            // Disk space pre-check AFTER library dedupe so already-imported items don't falsely block the batch.
+            var totalBytes: UInt64 = 0
+            var largestRemaining: UInt64 = 0
+            for entry in queue where entry.state == .pending {
+                let item = entry.media
+                if skipAlreadyImported && indexStore.isImported(item) { continue }
+                if libraryIndex?.contains(item) == true { continue }
+                let resume = Self.partialSize(for: Self.partialURL(for: item))
+                let remaining = item.sizeBytes > resume ? item.sizeBytes - resume : 0
+                totalBytes += remaining
+                largestRemaining = max(largestRemaining, remaining)
+            }
+            totalBytes += largestRemaining
+            if totalBytes > 0 {
+                let disk = Self.checkAvailableDiskSpace(requiredBytes: totalBytes)
+                if !disk.ok {
+                    let needStr = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file)
+                    let availStr = ByteCountFormatter.string(fromByteCount: Int64(disk.availableBytes), countStyle: .file)
+                    statusBanner = "手机剩余空间不足（需 \(needStr) + 500MB 余量，当前可用 \(availStr)）"
+                    isRunning = false
+                    return
+                }
+            }
+
+            // Request brief background execution time so switching apps mid-chunk doesn't immediately kill transfer.
+            var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+            bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "SonyFastConnect.BatchTransfer") {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+                bgTaskID = .invalid
+            }
+            defer {
+                if bgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                    bgTaskID = .invalid
+                }
+            }
+            // 只有完整读写权限才能创建/加入本 App 相册；受限(.limited)或仅添加(.addOnly)退回系统「最近项目」避免回滚。
+            let appAlbum = access.canManageAlbums ? await PhotoLibraryImporter.ensureAlbum() : nil
             guard myBatch == batchID else { return }
 
             var savedCount = 0
@@ -392,11 +413,12 @@ final class BatchTransferManager: ObservableObject {
                         gps: gpsLoc,
                         album: appAlbum
                     )
-                    // The save already landed in Photos; record it and drop the partial even
-                    // if the batch was cancelled while save was in flight, otherwise the next
-                    // run would import a duplicate.
-                    try? FileManager.default.removeItem(at: partialURL)
+                    // The save already landed in Photos; record it immediately, and only delete `.part`
+                    // if this batch still owns it (prevents deleting a restarted batch's active `.part`).
                     indexStore.markImported(item)
+                    if myBatch == batchID {
+                        try? FileManager.default.removeItem(at: partialURL)
+                    }
                     guard myBatch == batchID else { return }
                     queue[idx].state = .done
                     savedCount += 1
@@ -406,6 +428,10 @@ final class BatchTransferManager: ObservableObject {
                     }
                     break
                 } catch {
+                    // Never leave a full-size or oversized corrupt partial on disk (would block retryFailed).
+                    if expectedBytes > 0 && Self.partialSize(for: partialURL) >= expectedBytes {
+                        try? FileManager.default.removeItem(at: partialURL)
+                    }
                     if myBatch == batchID {
                         queue[idx].state = .failed(error.localizedDescription)
                     }

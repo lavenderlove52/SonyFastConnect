@@ -13,7 +13,9 @@ struct RAWStudioTabView: View {
     @State private var selectedPickerItem: PhotosPickerItem?
     @State private var activeEditorSource: RAWEditorSource?
     @State private var showLivePhotoStudio: Bool = false
+    @State private var showLUTManager: Bool = false
     @State private var showFilesImporter: Bool = false
+    @ObservedObject private var lutStore = LUTLibraryStore.shared
     @State private var isExtractingPhoto: Bool = false
     @State private var statusBanner: String?
     @State private var cachedFiles: [URL] = []
@@ -31,6 +33,7 @@ struct RAWStudioTabView: View {
                 VStack(spacing: 18) {
                     heroCard
                     livePhotoCard
+                    lutLibraryCard
 
                     if let status = statusBanner {
                         HStack(spacing: 8) {
@@ -57,6 +60,7 @@ struct RAWStudioTabView: View {
             .navigationTitle("P图工作室")
             .onAppear {
                 refreshCachedFiles()
+                lutStore.reload()
                 if writePhoneGPS { locationProvider.startUpdating() }
             }
             .onDisappear {
@@ -80,10 +84,17 @@ struct RAWStudioTabView: View {
                 .presentationBackground(Color.black)
                 .preferredColorScheme(.dark)
             }
-            .fullScreenCover(isPresented: $showLivePhotoStudio) {
+            .fullScreenCover(isPresented: $showLivePhotoStudio, onDismiss: {
+                lutStore.reload()
+            }) {
                 LivePhotoStudioView(onClose: { showLivePhotoStudio = false })
                     .presentationBackground(Color.black)
                     .preferredColorScheme(.dark)
+            }
+            .sheet(isPresented: $showLUTManager, onDismiss: {
+                lutStore.reload()
+            }) {
+                LUTLibraryManagerSheet(lutStore: lutStore)
             }
             .fileImporter(
                 isPresented: $showFilesImporter,
@@ -206,6 +217,45 @@ struct RAWStudioTabView: View {
                 showLivePhotoStudio = true
             } label: {
                 Label("制作 Live 实况图", systemImage: "rectangle.split.1x2")
+            }
+            .buttonStyle(AppleSecondaryPillStyle())
+        }
+        .padding(18)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(AppleTheme.hairline, lineWidth: 0.5)
+        )
+    }
+
+    private var lutLibraryCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "cube.transparent")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("本机 .cube LUT 库")
+                        .font(.headline)
+                    Text(lutStore.savedLUTs.isEmpty
+                         ? "统一管理 3D LUT · ARW 与 Live 图共用 · 支持导出到 SD 卡"
+                         : "已保存 \(lutStore.savedLUTs.count) 个 LUT · ARW 与 Live 图共用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            Button {
+                showLUTManager = true
+            } label: {
+                Label("管理 / 导出 LUT", systemImage: "square.stack.3d.up")
             }
             .buttonStyle(AppleSecondaryPillStyle())
         }
@@ -394,6 +444,178 @@ struct RAWStudioTabView: View {
         let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let mb = Double(bytes) / (1024 * 1024)
         return String(format: "%.1f MB", mb)
+    }
+}
+
+/// Phone-side `.cube` 3D LUT manager (CAMERA_LUT_MANAGEMENT_PLAN Step 1):
+/// Import, validate, rename, delete, and export `.cube` files to Files/SD card.
+private struct LUTLibraryManagerSheet: View {
+    @ObservedObject var lutStore: LUTLibraryStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var showImporter: Bool = false
+    @State private var renamingItem: StoredLUTItem?
+    @State private var renameText: String = ""
+    @State private var deletingItem: StoredLUTItem?
+    @State private var feedbackMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let msg = feedbackMessage {
+                    Section {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section {
+                    if lutStore.savedLUTs.isEmpty {
+                        ContentUnavailableView(
+                            "暂无保存的 LUT",
+                            systemImage: "cube.transparent",
+                            description: Text("点击右上角「导入」添加任意标准 3D .cube 文件，ARW 暗房与 Live 实况图均可直接选用。")
+                        )
+                        .listRowBackground(Color.clear)
+                    } else {
+                        ForEach(lutStore.savedLUTs) { item in
+                            HStack(spacing: 12) {
+                                Image(systemName: "cube.transparent")
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(lutMetaLabel(for: item.fileURL))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                ShareLink(item: item.fileURL) {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .font(.body)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    deletingItem = item
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                                Button {
+                                    renamingItem = item
+                                    renameText = item.name
+                                } label: {
+                                    Label("重命名", systemImage: "pencil")
+                                }
+                                .tint(.blue)
+                            }
+                            .contextMenu {
+                                Button {
+                                    renamingItem = item
+                                    renameText = item.name
+                                } label: {
+                                    Label("重命名", systemImage: "pencil")
+                                }
+                                ShareLink(item: item.fileURL) {
+                                    Label("导出到「文件」/ SD 卡", systemImage: "square.and.arrow.up")
+                                }
+                                Divider()
+                                Button(role: .destructive) {
+                                    deletingItem = item
+                                } label: {
+                                    Label("删除 LUT", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("已保存（\(lutStore.savedLUTs.count)）")
+                }
+
+                Section("导入到索尼相机（SD 卡中转指引）") {
+                    Text("点击任意 LUT 右侧分享图标 → 存储到「文件」或读卡器 SD 卡的 `/PRIVATE/SONY/PRO/LUT/` 目录，再在相机「曝光/颜色 → 颜色/色调 → 管理用户 LUT」中导入即可。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("本机 LUT 库")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Label("导入", systemImage: "plus")
+                    }
+                }
+            }
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    do {
+                        let stored = try lutStore.importLUT(from: url)
+                        feedbackMessage = "已导入并校验通过：\(stored.name)"
+                    } catch {
+                        feedbackMessage = "导入失败：\(error.localizedDescription)"
+                    }
+                case .failure(let err):
+                    feedbackMessage = "选择文件失败：\(err.localizedDescription)"
+                }
+            }
+            .alert("重命名 LUT", isPresented: Binding(
+                get: { renamingItem != nil },
+                set: { if !$0 { renamingItem = nil } }
+            )) {
+                TextField("新名称", text: $renameText)
+                Button("取消", role: .cancel) { renamingItem = nil }
+                Button("确定") {
+                    if let target = renamingItem {
+                        do {
+                            let updated = try lutStore.rename(target, to: renameText)
+                            feedbackMessage = "已重命名为：\(updated.name)"
+                        } catch {
+                            feedbackMessage = error.localizedDescription
+                        }
+                    }
+                    renamingItem = nil
+                }
+            }
+            .confirmationDialog(
+                "删除 LUT？",
+                isPresented: Binding(
+                    get: { deletingItem != nil },
+                    set: { if !$0 { deletingItem = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("删除 \(deletingItem?.name ?? "")", role: .destructive) {
+                    if let target = deletingItem {
+                        lutStore.delete(target)
+                        feedbackMessage = "已删除：\(target.name)"
+                    }
+                    deletingItem = nil
+                }
+                Button("取消", role: .cancel) { deletingItem = nil }
+            } message: {
+                Text("删除后不可恢复，但不影响已导出的成片。")
+            }
+        }
+    }
+
+    private func lutMetaLabel(for url: URL) -> String {
+        let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let kb = max(1, bytes / 1024)
+        return "\(kb) KB • .cube"
     }
 }
 #endif
