@@ -96,13 +96,26 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
             }
         }
 
+        // Remote-shoot mode advertises the ScalarWebAPI camera service (control + LiveView).
+        // `Send to Smartphone` (发送到智能手机) only exposes browsing endpoints
+        // (avContent / UPnP ContentDirectory), so the app must treat it as transfer-only.
+        let accessMode: CameraAccessMode
+        if cameraEndpoint != nil {
+            accessMode = .remoteControl
+        } else if avContentEndpoint != nil || contentDirectoryURL != nil {
+            accessMode = .transferOnly
+        } else {
+            accessMode = .unknown
+        }
+
         self.connected = true
         print("[SonyFastConnect][ScalarWebAPI] Connected to \(deviceModel) (camera=\(cameraEndpoint?.absoluteString ?? "nil"), avContent=\(avContentEndpoint?.absoluteString ?? "nil"))")
         return CameraDeviceSummary(
             manufacturer: deviceManufacturer,
             model: deviceModel,
             firmwareVersion: firmwareLabel,
-            sonyProtocolVersion: 100
+            sonyProtocolVersion: 100,
+            accessMode: accessMode
         )
     }
 

@@ -1,7 +1,6 @@
 #if canImport(SwiftUI) && canImport(UIKit)
 import SwiftUI
 import UIKit
-import Photos
 import SonyProtocolCore
 
 private enum MediaFormatFilter: Int, CaseIterable {
@@ -60,6 +59,7 @@ struct PhotoGalleryView: View {
     @State private var selectedKeys: Set<String> = []
     @StateObject private var importedStore = ImportedIndexStore()
     @StateObject private var batchManager = BatchTransferManager()
+    @State private var libraryIndex: PhotoLibraryIndex?
 
     // GPS geotagging
     @AppStorage("sfc.photos.writeGPS") private var writePhoneGPS: Bool = true
@@ -764,8 +764,21 @@ struct PhotoGalleryView: View {
             let items = try await client.listContents(slot: slot)
             guard UInt32(selectedSlotFilter) == slot else { return }
             mediaItems = items
+            await refreshLibraryIndex(markingItems: items)
         } catch {
             showToast("读取卡槽失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Marks camera items that already exist in the system library (for example imports
+    /// made by Sony's Creators' App) so "only unimported" and the one-tap import count stay accurate.
+    @MainActor
+    private func refreshLibraryIndex(markingItems items: [CameraMediaItem]) async {
+        guard PhotoLibraryImporter.hasReadAccess() else { return }
+        let index = await PhotoLibraryImporter.buildIndex()
+        libraryIndex = index
+        for item in items where index.contains(item) {
+            importedStore.markImported(item)
         }
     }
 
@@ -810,6 +823,31 @@ struct PhotoGalleryView: View {
     private func downloadAndSaveOriginal(_ item: CameraMediaItem) async {
         guard let client else { return }
 
+        let access = await PhotoLibraryImporter.requestAccess()
+        guard access.canWriteLibrary else {
+            showToast("未授予相册添加权限，请在设置开启")
+            return
+        }
+
+        if importedStore.isImported(item) {
+            showToast("相册中已存在 \(item.displayFileName)，已跳过")
+            return
+        }
+
+        if access.canReadLibrary {
+            var index = libraryIndex
+            if index == nil {
+                index = await PhotoLibraryImporter.buildIndex()
+                libraryIndex = index
+            }
+            if index?.contains(item) == true {
+                importedStore.markImported(item)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                showToast("相册中已存在 \(item.displayFileName)，已跳过")
+                return
+            }
+        }
+
         let disk = BatchTransferManager.checkAvailableDiskSpace(requiredBytes: item.sizeBytes)
         guard disk.ok else {
             showToast("手机剩余空间不足")
@@ -827,21 +865,14 @@ struct PhotoGalleryView: View {
         do {
             _ = try await client.downloadOriginal(item: item, destinationURL: tempURL)
 
-            let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard auth == .authorized || auth == .limited else {
-                showToast("未授予相册添加权限，请在设置开启")
-                return
-            }
-
             let gpsLocation = writePhoneGPS ? locationProvider.latestLocation : nil
-            let resType: PHAssetResourceType = item.isVideo ? .video : .photo
-            try await PHPhotoLibrary.shared().performChanges {
-                let req = PHAssetCreationRequest.forAsset()
-                req.addResource(with: resType, fileURL: tempURL, options: nil)
-                if let gpsLocation {
-                    req.location = gpsLocation
-                }
-            }
+            let album = access.canReadLibrary ? await PhotoLibraryImporter.ensureAlbum() : nil
+            try await PhotoLibraryImporter.save(
+                fileURL: tempURL,
+                item: item,
+                gps: gpsLocation,
+                album: album
+            )
             importedStore.markImported(item)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             let gpsTag = gpsLocation != nil ? "（已写 GPS）" : ""

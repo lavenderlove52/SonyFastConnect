@@ -38,6 +38,7 @@ private enum CaptureMode: String, CaseIterable {
 struct RemoteControlView: View {
     let client: (any SonyCameraClient)?
     let deviceModel: String
+    let accessMode: CameraAccessMode
     let autoStartLiveView: Bool
     let directShutter: Bool
     @Binding var statusText: String
@@ -92,6 +93,10 @@ struct RemoteControlView: View {
         return raw == 0x0001 || raw == 0x8005 // MF or DMF
     }
 
+    private var isTransferOnly: Bool {
+        accessMode == .transferOnly
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -128,6 +133,11 @@ struct RemoteControlView: View {
                 shutterDeck
             }
             .padding(.bottom, 10)
+            .disabled(isTransferOnly)
+
+            if isTransferOnly {
+                transferOnlyNotice
+            }
         }
         .preferredColorScheme(.dark)
         .confirmationDialog(
@@ -146,7 +156,7 @@ struct RemoteControlView: View {
             intervalConfigSheet
         }
         .onAppear {
-            guard client != nil else { return }
+            guard client != nil, !isTransferOnly else { return }
             Task {
                 await refreshProperties()
                 if autoStartLiveView && !isLiveViewRunning {
@@ -171,6 +181,7 @@ struct RemoteControlView: View {
                 }
             } else {
                 Task {
+                    guard !isTransferOnly else { return }
                     await refreshProperties()
                     if autoStartLiveView && !isLiveViewRunning {
                         await startLiveView()
@@ -181,6 +192,26 @@ struct RemoteControlView: View {
     }
 
     // MARK: - 1. Top Monitor Bar
+
+    private var transferOnlyNotice: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "paperplane.circle.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(.orange)
+            Text("相机处于「发送到智能手机」模式")
+                .font(.headline)
+                .foregroundStyle(.white)
+            Text("当前仅支持在「相册」中浏览与下载照片。\n如需遥控拍摄与实时取景，请在相机上切换到「遥控拍摄」（A7M5）或「使用智能手机控制」（α6400），再返回本页重新连接。")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.75))
+                .multilineTextAlignment(.center)
+        }
+        .padding(24)
+        .frame(maxWidth: 340)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding()
+    }
 
     private var topMonitorBar: some View {
         HStack(spacing: 10) {

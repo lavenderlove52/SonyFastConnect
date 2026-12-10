@@ -55,6 +55,15 @@ public struct ContentView: View {
         !sshPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var isTransferOnly: Bool {
+        deviceSummary?.accessMode == .transferOnly
+    }
+
+    private var accessModeBadge: String? {
+        guard activeClient != nil, let mode = deviceSummary?.accessMode, mode != .unknown else { return nil }
+        return mode == .transferOnly ? "传输模式" : "遥控模式"
+    }
+
     public var body: some View {
         TabView(selection: $selectedTab) {
             connectionTab
@@ -67,6 +76,7 @@ public struct ContentView: View {
             RemoteControlView(
                 client: activeClient,
                 deviceModel: deviceSummary?.model ?? "ILCE-7M5",
+                accessMode: deviceSummary?.accessMode ?? .unknown,
                 autoStartLiveView: autoStartLiveView,
                 directShutter: directShutter,
                 statusText: $statusText
@@ -266,6 +276,15 @@ public struct ContentView: View {
                                 .background(Color.secondary.opacity(0.15))
                                 .clipShape(Capsule())
                         }
+                        if let badge = accessModeBadge {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(isTransferOnly ? Color.orange : Color.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background((isTransferOnly ? Color.orange : Color.green).opacity(0.15))
+                                .clipShape(Capsule())
+                        }
                     }
 
                     HStack(spacing: 6) {
@@ -354,6 +373,9 @@ public struct ContentView: View {
             Text("2. 点击上方“首次配置相机凭证”填入一次即可加密保存在本机钥匙串，以后全程一键直连。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            Text("相机模式区别：\n• 遥控拍摄 / 使用智能手机控制：支持遥控、实时取景与传图\n• 发送到智能手机：仅支持在「相册」浏览与下载，不能遥控")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -402,11 +424,11 @@ public struct ContentView: View {
                 VStack(spacing: 8) {
                     Image(systemName: "camera.viewfinder")
                         .font(.title2)
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(isTransferOnly ? Color.secondary : Color.blue)
                     Text("遥控与实时取景")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text("触控对焦 • 曝光 • 录像")
+                        .foregroundStyle(isTransferOnly ? Color.secondary : Color.primary)
+                    Text(isTransferOnly ? "发送到手机模式不可用" : "触控对焦 • 曝光 • 录像")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -415,6 +437,7 @@ public struct ContentView: View {
                 .background(Color(uiColor: .secondarySystemGroupedBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
+            .disabled(isTransferOnly)
 
             Button {
                 selectedTab = 2
@@ -527,10 +550,10 @@ public struct ContentView: View {
                 detectedProto = first.detectedProtocol
                 statusText = "发现相机 \(first.ip)（\(first.detectedProtocol)），正在连接..."
             } else {
-                statusText = "未发现开启遥控拍摄的相机"
+                statusText = "未发现可连接的相机"
                 errorHint = ConnectionErrorHint(
                     title: "未发现 Sony 相机",
-                    checklist: "请确认：\n1. A7M5：已开机且「遥控拍摄」开启\n2. α6400：已开启「使用智能手机控制」并连接相机 DIRECT-... Wi-Fi\n3. iOS「设置 → 隐私与安全性 → 本地网络」已允许本 App",
+                    checklist: "请确认：\n1. A7M5：已开机，并开启「遥控拍摄」（遥控+取景）或「发送到智能手机」（仅浏览/传输）\n2. α6400：已开启「使用智能手机控制」或「发送到智能手机」，并连接相机 DIRECT-... Wi-Fi\n3. iOS「设置 → 隐私与安全性 → 本地网络」已允许本 App",
                     suggestWiFiSettings: true,
                     suggestEditCredentials: false
                 )
@@ -577,7 +600,11 @@ public struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             #endif
-            statusText = "已连接 • \(targetIP)"
+            if summary.accessMode == .unknown {
+                statusText = "已连接 • \(targetIP)"
+            } else {
+                statusText = "已连接 • \(targetIP) · \(summary.accessMode.localizedLabel)"
+            }
         } catch is CancellationError {
             await client.disconnect()
             statusText = "已取消连接"
@@ -606,7 +633,7 @@ public struct ContentView: View {
             } else {
                 errorHint = ConnectionErrorHint(
                     title: "无法建立连接",
-                    checklist: "原因：\(desc)\n请确认相机屏幕未休眠且遥控拍摄已开启。",
+                    checklist: "原因：\(desc)\n请确认相机屏幕未休眠，且已开启「遥控拍摄」或「发送到智能手机」。",
                     suggestWiFiSettings: true,
                     suggestEditCredentials: false
                 )

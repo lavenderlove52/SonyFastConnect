@@ -170,7 +170,8 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
             manufacturer: deviceInfo.manufacturer,
             model: deviceInfo.model,
             firmwareVersion: deviceInfo.deviceVersion,
-            sonyProtocolVersion: sonyProtocolVersion
+            sonyProtocolVersion: sonyProtocolVersion,
+            accessMode: .remoteControl
         )
     }
 

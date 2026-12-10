@@ -30,22 +30,42 @@ public struct CameraConnectionConfig: Sendable, Equatable {
     }
 }
 
+/// Which camera-side function the connection is serving.
+/// `Send to Smartphone` (发送到智能手机) exposes browse/download only, while
+/// remote-shoot mode (遥控拍摄 / 使用智能手机控制) additionally allows control and LiveView.
+public enum CameraAccessMode: String, Sendable, Equatable {
+    case remoteControl
+    case transferOnly
+    case unknown
+
+    public var localizedLabel: String {
+        switch self {
+        case .remoteControl: return "遥控模式"
+        case .transferOnly:  return "传输模式（仅浏览与下载）"
+        case .unknown:       return "模式未知"
+        }
+    }
+}
+
 public struct CameraDeviceSummary: Sendable, Equatable {
     public let manufacturer: String
     public let model: String
     public let firmwareVersion: String
     public let sonyProtocolVersion: UInt16?
+    public let accessMode: CameraAccessMode
 
     public init(
         manufacturer: String,
         model: String,
         firmwareVersion: String,
-        sonyProtocolVersion: UInt16? = nil
+        sonyProtocolVersion: UInt16? = nil,
+        accessMode: CameraAccessMode = .unknown
     ) {
         self.manufacturer = manufacturer
         self.model = model
         self.firmwareVersion = firmwareVersion
         self.sonyProtocolVersion = sonyProtocolVersion
+        self.accessMode = accessMode
     }
 }
 

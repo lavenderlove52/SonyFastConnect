@@ -1,6 +1,5 @@
 #if canImport(UIKit)
 import Foundation
-import Photos
 import CoreLocation
 import SonyProtocolCore
 
@@ -232,6 +231,7 @@ final class BatchTransferManager: ObservableObject {
             client: client,
             indexStore: indexStore,
             skipAlreadyImported: skipAlreadyImported,
+            checkLibraryDedup: true,
             gpsLocationProvider: gpsLocationProvider
         )
     }
@@ -255,6 +255,7 @@ final class BatchTransferManager: ObservableObject {
             client: client,
             indexStore: indexStore,
             skipAlreadyImported: false,
+            checkLibraryDedup: false,
             gpsLocationProvider: gpsLocationProvider
         )
     }
@@ -278,6 +279,7 @@ final class BatchTransferManager: ObservableObject {
         client: any SonyCameraClient,
         indexStore: ImportedIndexStore,
         skipAlreadyImported: Bool,
+        checkLibraryDedup: Bool,
         gpsLocationProvider: @escaping () -> CLLocation?
     ) {
         isRunning = true
@@ -285,17 +287,29 @@ final class BatchTransferManager: ObservableObject {
         let myBatch = batchID
 
         runTask = Task {
-            let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard auth == .authorized || auth == .limited else {
+            let access = await PhotoLibraryImporter.requestAccess()
+            guard access.canWriteLibrary else {
                 if myBatch == batchID {
                     statusBanner = "未授予相册添加权限，请在 iOS 设置中开启"
                     isRunning = false
                 }
                 return
             }
+            guard myBatch == batchID else { return }
+
+            var libraryIndex: PhotoLibraryIndex?
+            if checkLibraryDedup && access.canReadLibrary {
+                statusBanner = "正在检查照片库中已存在的文件..."
+                libraryIndex = await PhotoLibraryImporter.buildIndex()
+                guard myBatch == batchID else { return }
+            }
+            // 只有读写权限才能创建/加入本 App 相册；仅有 addOnly 时退回系统「最近项目」。
+            let appAlbum = access.canReadLibrary ? await PhotoLibraryImporter.ensureAlbum() : nil
+            guard myBatch == batchID else { return }
 
             var savedCount = 0
             var skippedCount = 0
+            var existingCount = 0
             var failedCount = 0
 
             for idx in queue.indices {
@@ -306,6 +320,12 @@ final class BatchTransferManager: ObservableObject {
                 if skipAlreadyImported && indexStore.isImported(item) {
                     queue[idx].state = .skipped
                     skippedCount += 1
+                    continue
+                }
+                if libraryIndex?.contains(item) == true {
+                    queue[idx].state = .skipped
+                    existingCount += 1
+                    indexStore.markImported(item)
                     continue
                 }
 
@@ -352,7 +372,6 @@ final class BatchTransferManager: ObservableObject {
                     guard myBatch == batchID else { return }
 
                     let gpsLoc = gpsLocationProvider()
-                    let resType: PHAssetResourceType = item.isVideo ? .video : .photo
                     // Photos infers the resource type from the file extension, so link/copy the
                     // `.part` file under its real name before importing.
                     let importURL = FileManager.default.temporaryDirectory
@@ -361,13 +380,12 @@ final class BatchTransferManager: ObservableObject {
                     if (try? FileManager.default.linkItem(at: partialURL, to: importURL)) == nil {
                         try FileManager.default.copyItem(at: partialURL, to: importURL)
                     }
-                    try await PHPhotoLibrary.shared().performChanges {
-                        let req = PHAssetCreationRequest.forAsset()
-                        req.addResource(with: resType, fileURL: importURL, options: nil)
-                        if let gpsLoc {
-                            req.location = gpsLoc
-                        }
-                    }
+                    try await PhotoLibraryImporter.save(
+                        fileURL: importURL,
+                        item: item,
+                        gps: gpsLoc,
+                        album: appAlbum
+                    )
                     guard myBatch == batchID else { return }
                     try? FileManager.default.removeItem(at: partialURL)
                     indexStore.markImported(item)
@@ -393,8 +411,13 @@ final class BatchTransferManager: ObservableObject {
                 var parts: [String] = []
                 if savedCount > 0 { parts.append("成功 \(savedCount) 张") }
                 if skippedCount > 0 { parts.append("跳过已导入 \(skippedCount) 张") }
+                if existingCount > 0 { parts.append("跳过相册已存在 \(existingCount) 张") }
                 if failedCount > 0 { parts.append("失败 \(failedCount) 张") }
-                statusBanner = parts.isEmpty ? "传输结束" : "批量传输完成：" + parts.joined(separator: "，")
+                var banner = parts.isEmpty ? "传输结束" : "批量传输完成：" + parts.joined(separator: "，")
+                if checkLibraryDedup && !access.canReadLibrary {
+                    banner += "（无相册读取权限，仅按本地记录去重）"
+                }
+                statusBanner = banner
             }
         }
     }
