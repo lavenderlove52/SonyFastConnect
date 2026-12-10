@@ -84,6 +84,12 @@ struct PhotoGalleryView: View {
         formatFilter != .all || onlyUnimported
     }
 
+    /// `importedStore` 只记录本 App 保存过的文件；相册里由其他 App 导入的文件
+    /// 只作为当前会话的内存快照存在，二者都不能混写成一个持久标记。
+    private func isAlreadyImported(_ item: CameraMediaItem) -> Bool {
+        importedStore.isImported(item) || (libraryIndex?.contains(item) ?? false)
+    }
+
     private func computeFilteredItems() -> [CameraMediaItem] {
         var result = mediaItems.filter { Int($0.slot) == selectedSlotFilter }
         switch formatFilter {
@@ -92,7 +98,7 @@ struct PhotoGalleryView: View {
         case .raw:  result = result.filter { $0.fileExtension == "arw" }
         }
         if onlyUnimported {
-            result = result.filter { !importedStore.isImported($0) }
+            result = result.filter { !isAlreadyImported($0) }
         }
         result.sort { a, b in
             let ta = a.createdAt ?? .distantPast
@@ -123,7 +129,7 @@ struct PhotoGalleryView: View {
 
     var body: some View {
         let filtered = computeFilteredItems()
-        let unimportedItems = filtered.filter { !importedStore.isImported($0) }
+        let unimportedItems = filtered.filter { !isAlreadyImported($0) }
         let displayed = Array(filtered.prefix(visibleLimit))
         let indexByKey = Dictionary(uniqueKeysWithValues: displayed.enumerated().map { ($1.uniqueKey, $0) })
         let groups = groupByDate(displayed)
@@ -568,7 +574,7 @@ struct PhotoGalleryView: View {
         let selectedItems = filteredItems.filter { selectedKeys.contains($0.uniqueKey) }
         return HStack(spacing: 10) {
             Button("全选未导入") {
-                let unimported = filteredItems.filter { !importedStore.isImported($0) }
+                let unimported = filteredItems.filter { !isAlreadyImported($0) }
                 selectedKeys = Set(unimported.map(\.uniqueKey))
             }
             .font(.caption)
@@ -604,7 +610,7 @@ struct PhotoGalleryView: View {
     private func thumbnailCell(for item: CameraMediaItem) -> some View {
         let _ = cacheRevision
         let isPicked = selectedKeys.contains(item.uniqueKey)
-        let imported = importedStore.isImported(item)
+        let imported = isAlreadyImported(item)
 
         ZStack {
             Rectangle()
@@ -764,22 +770,19 @@ struct PhotoGalleryView: View {
             let items = try await client.listContents(slot: slot)
             guard UInt32(selectedSlotFilter) == slot else { return }
             mediaItems = items
-            await refreshLibraryIndex(markingItems: items)
+            // 照片库扫描在后台进行，不阻塞列表刷新；并发扫描由 buildIndex 合并。
+            Task { await refreshLibraryIndex() }
         } catch {
             showToast("读取卡槽失败：\(error.localizedDescription)")
         }
     }
 
-    /// Marks camera items that already exist in the system library (for example imports
-    /// made by Sony's Creators' App) so "only unimported" and the one-tap import count stay accurate.
+    /// 记录照片库中已存在的相机条目（例如 Creators' App 导入的），
+    /// 仅保存在内存里；不写入持久导入索引，避免把"相册里存在"误当成"本 App 已导入"。
     @MainActor
-    private func refreshLibraryIndex(markingItems items: [CameraMediaItem]) async {
+    private func refreshLibraryIndex() async {
         guard PhotoLibraryImporter.hasReadAccess() else { return }
-        let index = await PhotoLibraryImporter.buildIndex()
-        libraryIndex = index
-        for item in items where index.contains(item) {
-            importedStore.markImported(item)
-        }
+        libraryIndex = await PhotoLibraryImporter.buildIndex()
     }
 
     @MainActor
@@ -821,7 +824,9 @@ struct PhotoGalleryView: View {
 
     @MainActor
     private func downloadAndSaveOriginal(_ item: CameraMediaItem) async {
-        guard let client else { return }
+        guard let client, downloadingItemKey == nil else { return }
+        downloadingItemKey = item.uniqueKey
+        defer { downloadingItemKey = nil }
 
         let access = await PhotoLibraryImporter.requestAccess()
         guard access.canWriteLibrary else {
@@ -829,19 +834,17 @@ struct PhotoGalleryView: View {
             return
         }
 
-        if importedStore.isImported(item) {
-            showToast("相册中已存在 \(item.displayFileName)，已跳过")
-            return
-        }
+        // 「再存」表示用户明确要求重新保存本 App 之前导入过的文件，此时跳过相册去重，
+        // 否则文件已在 Photos 中被删除后仍会被旧标记拦住。
+        let isReSave = importedStore.isImported(item)
 
-        if access.canReadLibrary {
+        if !isReSave, access.canReadLibrary {
             var index = libraryIndex
             if index == nil {
                 index = await PhotoLibraryImporter.buildIndex()
                 libraryIndex = index
             }
             if index?.contains(item) == true {
-                importedStore.markImported(item)
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 showToast("相册中已存在 \(item.displayFileName)，已跳过")
                 return
@@ -853,9 +856,6 @@ struct PhotoGalleryView: View {
             showToast("手机剩余空间不足")
             return
         }
-
-        downloadingItemKey = item.uniqueKey
-        defer { downloadingItemKey = nil }
 
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("sfc-\(UUID().uuidString)-\(item.displayFileName)")

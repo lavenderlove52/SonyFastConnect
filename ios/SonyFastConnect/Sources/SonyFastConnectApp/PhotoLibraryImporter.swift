@@ -26,8 +26,8 @@ struct PhotoLibraryIndex: Sendable {
         let sameKind = candidates.filter { $0.isVideo == item.isVideo }
         guard !sameKind.isEmpty else { return false }
         guard let itemDate = item.createdAt else {
-            // 拍摄时间未知时退化为文件名匹配，避免遗漏 Creators' App 已导入的文件。
-            return true
+            // 没有拍摄时间就无法区分换卡/格式化后重名的新文件，宁可不跳过，避免漏导。
+            return false
         }
         return sameKind.contains { candidate in
             guard let date = candidate.creationDate else { return false }
@@ -126,21 +126,26 @@ struct PhotoLibraryIndex: Sendable {
 @MainActor
 enum PhotoLibraryImporter {
     static let appAlbumName = "SonyFastConnect"
-    static let peerAlbumKeywords = ["creators", "imaging edge", "sony"]
+    static let peerAlbumKeywords = ["creators", "imaging edge"]
 
     enum Access {
         case readWrite
+        case limited
         case addOnly
         case denied
 
-        var canReadLibrary: Bool { self == .readWrite }
+        var canReadLibrary: Bool { self == .readWrite || self == .limited }
         var canWriteLibrary: Bool { self != .denied }
+        var isLimited: Bool { self == .limited }
     }
 
     static func requestAccess() async -> Access {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        if status == .authorized || status == .limited {
+        if status == .authorized {
             return .readWrite
+        }
+        if status == .limited {
+            return .limited
         }
         let addStatus = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         if addStatus == .authorized || addStatus == .limited {
@@ -155,27 +160,50 @@ enum PhotoLibraryImporter {
         return status == .authorized || status == .limited
     }
 
+    private static var indexBuildTask: Task<PhotoLibraryIndex, Never>?
+
     static func buildIndex() async -> PhotoLibraryIndex {
+        if let task = indexBuildTask {
+            return await task.value
+        }
         let albumName = appAlbumName
         let keywords = peerAlbumKeywords
-        return await Task.detached(priority: .userInitiated) { [albumName, keywords] in
+        let task = Task.detached(priority: .userInitiated) { [albumName, keywords] in
             PhotoLibraryIndex.buildFromLibrary(appAlbumName: albumName, peerKeywords: keywords)
-        }.value
+        }
+        indexBuildTask = task
+        let index = await task.value
+        indexBuildTask = nil
+        return index
     }
+
+    private static var albumCreationTask: Task<PHAssetCollection?, Never>?
 
     static func ensureAlbum(named name: String? = nil) async -> PHAssetCollection? {
         let albumName = name ?? appAlbumName
         if let existing = PhotoLibraryIndex.album(named: albumName) {
             return existing
         }
-        do {
-            try await PHPhotoLibrary.shared().performChanges {
-                _ = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: albumName)
-            }
-        } catch {
-            return nil
+        if let task = albumCreationTask {
+            return await task.value
         }
-        return PhotoLibraryIndex.album(named: albumName)
+        let task = Task { () -> PHAssetCollection? in
+            if let existing = PhotoLibraryIndex.album(named: albumName) {
+                return existing
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    _ = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: albumName)
+                }
+            } catch {
+                return nil
+            }
+            return PhotoLibraryIndex.album(named: albumName)
+        }
+        albumCreationTask = task
+        let result = await task.value
+        albumCreationTask = nil
+        return result
     }
 
     /// Saves the downloaded original and, when an album is supplied, adds it to this
@@ -187,9 +215,12 @@ enum PhotoLibraryImporter {
         album: PHAssetCollection?
     ) async throws {
         let resType: PHAssetResourceType = item.isVideo ? .video : .photo
+        // Keep the camera filename so the library index can recognize this app's own saves.
+        let options = PHAssetResourceCreationOptions()
+        options.originalFilename = item.displayFileName
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: resType, fileURL: fileURL, options: nil)
+            request.addResource(with: resType, fileURL: fileURL, options: options)
             if let gps {
                 request.location = gps
             }

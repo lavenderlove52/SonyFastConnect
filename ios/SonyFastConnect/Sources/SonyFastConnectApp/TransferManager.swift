@@ -325,7 +325,6 @@ final class BatchTransferManager: ObservableObject {
                 if libraryIndex?.contains(item) == true {
                     queue[idx].state = .skipped
                     existingCount += 1
-                    indexStore.markImported(item)
                     continue
                 }
 
@@ -414,8 +413,12 @@ final class BatchTransferManager: ObservableObject {
                 if existingCount > 0 { parts.append("跳过相册已存在 \(existingCount) 张") }
                 if failedCount > 0 { parts.append("失败 \(failedCount) 张") }
                 var banner = parts.isEmpty ? "传输结束" : "批量传输完成：" + parts.joined(separator: "，")
-                if checkLibraryDedup && !access.canReadLibrary {
-                    banner += "（无相册读取权限，仅按本地记录去重）"
+                if checkLibraryDedup {
+                    if !access.canReadLibrary {
+                        banner += "（无相册读取权限，仅按本地记录去重）"
+                    } else if access.isLimited {
+                        banner += "（相册权限为部分照片，可能无法完整去重）"
+                    }
                 }
                 statusBanner = banner
             }
