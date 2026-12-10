@@ -830,7 +830,7 @@ private struct SwipePhotoViewer: View {
                                 .foregroundStyle(.white.opacity(0.9))
                                 .multilineTextAlignment(.center)
                         }
-                        HStack(spacing: 10) {
+                        HStack(spacing: 12) {
                             Button {
                                 onOpenColorEditor(item)
                             } label: {
@@ -840,8 +840,7 @@ private struct SwipePhotoViewer: View {
                                 )
                                 .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
+                            .buttonStyle(AppleGlassPillStyle(highlighted: false))
                             .disabled(downloadingItemKey != nil)
 
                             Button {
@@ -849,7 +848,7 @@ private struct SwipePhotoViewer: View {
                             } label: {
                                 if downloadingItemKey == item.uniqueKey {
                                     ProgressView()
-                                        .tint(.white)
+                                        .tint(.black)
                                         .frame(maxWidth: .infinity)
                                 } else {
                                     Label(
@@ -861,7 +860,7 @@ private struct SwipePhotoViewer: View {
                                     .frame(maxWidth: .infinity)
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(AppleGlassPillStyle(highlighted: true))
                             .disabled(downloadingItemKey != nil)
                         }
                     }

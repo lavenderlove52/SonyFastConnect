@@ -100,26 +100,20 @@ struct RAWStudioTabView: View {
     }
 
     private var heroCard: some View {
-        VStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [.orange, .pink],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 54, height: 54)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(width: 48, height: 48)
                     Image(systemName: "slider.horizontal.3")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(.primary)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("14-bit ARW 暗房工作室")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("14-bit ARW 暗房")
                         .font(.headline)
-                    Text("内置 LibRaw 引擎，直接解 A7M5 / α6400 原生 ARW，支持 Lightroom 手动降噪与 .cube LUT")
+                    Text("原生解 A7M5 / α6400 ARW · 手动降噪 · 3D LUT")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -135,51 +129,47 @@ struct RAWStudioTabView: View {
                 ) {
                     Label("从手机相册选择 ARW / 照片", systemImage: "photo.on.rectangle")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 13)
+                        .background(Color.primary)
+                        .clipShape(Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
                 .disabled(isExtractingPhoto)
 
                 Button {
                     showFilesImporter = true
                 } label: {
-                    Label("从「文件」App 打开（外接盘 / iCloud）", systemImage: "folder")
-                        .font(.subheadline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
+                    Label("从「文件」打开（外接盘 / iCloud）", systemImage: "folder")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(AppleSecondaryPillStyle())
                 .disabled(isExtractingPhoto)
             }
         }
-        .padding(16)
+        .padding(18)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(AppleTheme.hairline, lineWidth: 0.5)
+        )
     }
 
     private var livePhotoCard: some View {
-        VStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [.yellow, .orange],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 54, height: 54)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(width: 48, height: 48)
                     Image(systemName: "livephoto")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.black)
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(.primary)
                 }
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("视频转 Live 实况图")
                         .font(.headline)
-                    Text("支持单画面 / 三格横屏合并竖屏、套用 .cube LUT 与 S-Log3 还原、按本机分辨率导出实况照片")
+                    Text("单画面 / 三格横屏合并竖屏 · .cube LUT · 本机分辨率")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -189,18 +179,17 @@ struct RAWStudioTabView: View {
             Button {
                 showLivePhotoStudio = true
             } label: {
-                Label("制作 Live 实况图（支持三格竖屏）", systemImage: "rectangle.split.1x2.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.black)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                Label("制作 Live 实况图", systemImage: "rectangle.split.1x2")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.yellow)
+            .buttonStyle(AppleSecondaryPillStyle())
         }
-        .padding(16)
+        .padding(18)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(AppleTheme.hairline, lineWidth: 0.5)
+        )
     }
 
     @ViewBuilder
@@ -225,9 +214,9 @@ struct RAWStudioTabView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: fileURL.pathExtension.lowercased() == "arw" ? "camera.filters" : "photo")
-                                    .font(.title3)
-                                    .foregroundStyle(.orange)
-                                    .frame(width: 32)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 28)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(fileURL.lastPathComponent)
                                         .font(.subheadline.weight(.medium))
@@ -239,11 +228,11 @@ struct RAWStudioTabView: View {
                                 }
                                 Spacer()
                                 Text(fileURL.pathExtension.uppercased())
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(fileURL.pathExtension.lowercased() == "arw" ? Color.orange : Color.blue)
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.primary.opacity(0.06))
                                     .clipShape(Capsule())
                                 Image(systemName: "chevron.right")
                                     .font(.caption)

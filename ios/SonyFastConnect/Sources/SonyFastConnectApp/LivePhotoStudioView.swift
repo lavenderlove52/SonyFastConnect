@@ -142,12 +142,8 @@ struct LivePhotoStudioView: View {
         HStack(spacing: 10) {
             Button { onClose() } label: {
                 Image(systemName: "xmark")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.12))
-                    .clipShape(Circle())
             }
+            .buttonStyle(AppleCircleIconStyle())
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("视频转 Live 实况图")
@@ -155,7 +151,7 @@ struct LivePhotoStudioView: View {
                     .foregroundStyle(.white)
                 Text("\(Int(currentOutputSize.width))×\(Int(currentOutputSize.height)) • \(String(format: "%.1fs", durationSeconds)) • \(selectedLook.displayName)")
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.65))
+                    .foregroundStyle(.white.opacity(0.5))
                     .lineLimit(1)
             }
 
@@ -166,23 +162,22 @@ struct LivePhotoStudioView: View {
             } label: {
                 if isExporting {
                     ProgressView()
-                        .tint(.white)
-                        .frame(width: 78, height: 32)
+                        .tint(.black)
+                        .frame(width: 64, height: 16)
                 } else {
                     Text("导出 Live")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(hasAnyVideo ? Color.yellow : Color.gray.opacity(0.5))
-                        .clipShape(Capsule())
+                        .font(.caption.weight(.semibold))
                 }
             }
+            .buttonStyle(AppleGlassPillStyle(highlighted: hasAnyVideo))
             .disabled(!hasAnyVideo || isExporting)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color(white: 0.08))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(AppleTheme.studioDeck)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(AppleTheme.darkHairline).frame(height: 0.5)
+        }
     }
 
     // MARK: - Preview Canvas
@@ -196,25 +191,27 @@ struct LivePhotoStudioView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .padding(10)
             } else {
-                VStack(spacing: 12) {
-                    Image(systemName: layoutMode == .threePanelVertical ? "rectangle.split.1x2.fill" : "livephoto")
-                        .font(.system(size: 42))
-                        .foregroundStyle(.yellow.opacity(0.8))
+                VStack(spacing: 14) {
+                    Image(systemName: layoutMode == .threePanelVertical ? "rectangle.split.1x2" : "livephoto")
+                        .font(.system(size: 38, weight: .light))
+                        .foregroundStyle(.white.opacity(0.65))
                     Text(layoutMode == .threePanelVertical
-                         ? "选择 1~3 段横屏视频，自动拼合为竖屏电影感 Live 图"
-                         : "从手机相册选择一段相机视频，剪切 1.5~5 秒导出 Live 图")
+                         ? "选择 1~3 段横屏视频，拼合为竖屏电影感 Live 实况图"
+                         : "从手机相册选择一段视频，剪切 1.5~5 秒导出 Live 实况图")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(.white.opacity(0.6))
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 28)
+                        .padding(.horizontal, 32)
 
                     PhotosPicker(selection: $pickerItem, matching: .videos, photoLibrary: .shared()) {
                         Label("从手机相册选择视频", systemImage: "film.stack")
                             .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 11)
+                            .background(Color.white)
+                            .clipShape(Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.yellow)
-                    .foregroundStyle(.black)
                 }
             }
 
@@ -222,12 +219,12 @@ struct LivePhotoStudioView: View {
             VStack {
                 HStack {
                     if previewImage != nil {
-                        Label("LIVE 预览", systemImage: "livephoto")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.yellow)
-                            .padding(.horizontal, 8)
+                        Label("LIVE", systemImage: "livephoto")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AppleTheme.cameraGold)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(.black.opacity(0.65))
+                            .background(.black.opacity(0.6))
                             .clipShape(Capsule())
                     }
                     Spacer()
@@ -317,11 +314,11 @@ struct LivePhotoStudioView: View {
                         } label: {
                             Text(mode.rawValue)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(layoutMode == mode ? .black : .white)
+                                .foregroundStyle(layoutMode == mode ? .black : .white.opacity(0.88))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
-                                .background(layoutMode == mode ? Color.yellow : Color.white.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .padding(.vertical, 8)
+                                .background(layoutMode == mode ? Color.white : AppleTheme.studioChip)
+                                .clipShape(Capsule())
                         }
                     }
                 }
@@ -343,11 +340,11 @@ struct LivePhotoStudioView: View {
                                         .font(.system(size: 9))
                                         .opacity(0.8)
                                 }
-                                .foregroundStyle(selected ? .black : .white)
+                                .foregroundStyle(selected ? .black : .white.opacity(0.85))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(selected ? Color.orange : Color.white.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .padding(.vertical, 7)
+                                .background(selected ? Color.white : AppleTheme.studioChip)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                         }
                     }
@@ -364,19 +361,25 @@ struct LivePhotoStudioView: View {
                             systemImage: "video.badge.plus"
                         )
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .padding(.horizontal, 12)
+                        .background(AppleTheme.studioChip)
+                        .clipShape(Capsule())
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.yellow)
 
                     if layoutMode == .threePanelVertical, let primary = slots.first(where: { $0.url != nil }) {
                         Button("同片三段") {
                             autoSplitOneVideoIntoThree(primary)
                         }
                         .font(.caption.weight(.semibold))
-                        .buttonStyle(.bordered)
-                        .tint(.orange)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(AppleTheme.studioChip)
+                        .clipShape(Capsule())
                     }
                 }
                 .padding(.horizontal, 14)
@@ -465,11 +468,11 @@ struct LivePhotoStudioView: View {
                                 } label: {
                                     Text(item.name)
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(isSelected ? .black : .white)
-                                        .padding(.horizontal, 12)
+                                        .foregroundStyle(isSelected ? .black : .white.opacity(0.88))
+                                        .padding(.horizontal, 13)
                                         .padding(.vertical, 8)
-                                        .background(isSelected ? Color.orange : Color.white.opacity(0.12))
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .background(isSelected ? Color.white : AppleTheme.studioChip)
+                                        .clipShape(Capsule())
                                 }
                                 .contextMenu {
                                     Button(role: .destructive) {
@@ -532,11 +535,11 @@ struct LivePhotoStudioView: View {
                                         .font(.system(size: 10, design: .monospaced))
                                         .opacity(0.75)
                                 }
-                                .foregroundStyle(selected ? .black : .white)
+                                .foregroundStyle(selected ? .black : .white.opacity(0.88))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(selected ? Color.yellow : Color.white.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .padding(.vertical, 9)
+                                .background(selected ? Color.white : AppleTheme.studioChip)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .disabled(disabled)
                             .opacity(disabled ? 0.35 : 1.0)
@@ -559,11 +562,11 @@ struct LivePhotoStudioView: View {
                             } label: {
                                 Text(style.rawValue)
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(selected ? .black : .white)
+                                    .foregroundStyle(selected ? .black : .white.opacity(0.88))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 8)
-                                    .background(selected ? Color.orange : Color.white.opacity(0.12))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .background(selected ? Color.white : AppleTheme.studioChip)
+                                    .clipShape(Capsule())
                             }
                         }
                     }
@@ -584,11 +587,11 @@ struct LivePhotoStudioView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(selected ? .black : .white)
-                .padding(.horizontal, 12)
+                .foregroundStyle(selected ? .black : .white.opacity(0.88))
+                .padding(.horizontal, 13)
                 .padding(.vertical, 8)
-                .background(selected ? Color.yellow : Color.white.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .background(selected ? Color.white : AppleTheme.studioChip)
+                .clipShape(Capsule())
         }
     }
 
@@ -598,20 +601,20 @@ struct LivePhotoStudioView: View {
         range: ClosedRange<Double>,
         display: String
     ) -> some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 3) {
             HStack {
                 Text(title)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.8))
                 Spacer()
                 Text(display)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.yellow)
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(AppleTheme.cameraGold)
             }
             Slider(value: value, in: range)
-                .tint(.yellow)
+                .tint(.white)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
     }
 
     @MainActor

@@ -247,11 +247,11 @@ public struct ContentView: View {
             HStack(spacing: 14) {
                 ZStack {
                     Circle()
-                        .fill(activeClient != nil ? Color.green.opacity(0.15) : Color.blue.opacity(0.12))
-                        .frame(width: 56, height: 56)
-                    Image(systemName: "camera.fill")
-                        .font(.title2)
-                        .foregroundStyle(activeClient != nil ? .green : .blue)
+                        .fill(activeClient != nil ? Color.green.opacity(0.14) : Color.primary.opacity(0.06))
+                        .frame(width: 52, height: 52)
+                    Image(systemName: "camera.aperture")
+                        .font(.title2.weight(.medium))
+                        .foregroundStyle(activeClient != nil ? .green : .primary)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -292,21 +292,20 @@ public struct ContentView: View {
                 } label: {
                     HStack(spacing: 8) {
                         if isBusy {
-                            ProgressView().tint(.white)
-                            Text("正在连接（点击取消）")
-                                .fontWeight(.semibold)
+                            ProgressView().tint(Color(uiColor: .systemBackground))
+                            Text("正在连接（轻点取消）")
                         } else {
                             Image(systemName: activeClient == nil ? "bolt.horizontal.fill" : "arrow.triangle.2.circlepath")
                             Text(activeClient == nil ? "一键连接相机" : "重新连接")
-                                .fontWeight(.semibold)
                         }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(isBusy ? .orange : .blue)
-                .controlSize(.large)
+                .buttonStyle(
+                    ApplePrimaryPillStyle(
+                        background: isBusy ? Color.secondary : Color.primary,
+                        foreground: Color(uiColor: .systemBackground)
+                    )
+                )
 
                 HStack(spacing: 10) {
                     #if canImport(UIKit) && canImport(AVFoundation)
@@ -314,9 +313,8 @@ public struct ContentView: View {
                         showQRScanner = true
                     } label: {
                         Label("扫码直连", systemImage: "qrcode.viewfinder")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(AppleSecondaryPillStyle())
                     .disabled(isBusy)
                     #endif
 
@@ -324,19 +322,18 @@ public struct ContentView: View {
                         Button(role: .destructive) {
                             Task { await disconnectCamera() }
                         } label: {
-                            Label("断开连接", systemImage: "xmark.circle")
-                                .frame(maxWidth: .infinity)
+                            Label("断开连接", systemImage: "xmark")
+                                .foregroundStyle(.red)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(AppleSecondaryPillStyle())
                         .disabled(isBusy)
                     } else {
                         Button {
                             showSettingsSheet = true
                         } label: {
                             Label("连接设置", systemImage: "slider.horizontal.3")
-                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(AppleSecondaryPillStyle())
                         .disabled(isBusy)
                     }
                 }

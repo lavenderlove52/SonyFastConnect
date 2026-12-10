@@ -122,20 +122,20 @@ struct RAWColorEditorView: View {
                     VStack {
                         HStack(alignment: .top) {
                             if isComparingOriginal {
-                                Text("原图对比")
-                                    .font(.caption.weight(.bold))
+                                Text("原图")
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.black)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4)
-                                    .background(.yellow)
+                                    .background(AppleTheme.cameraGold)
                                     .clipShape(Capsule())
                             } else if previewImage != nil {
-                                Text("长按画面对比原图")
+                                Text("长按对比原图")
                                     .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.6))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(.black.opacity(0.4))
+                                    .foregroundStyle(.white.opacity(0.55))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(.black.opacity(0.45))
                                     .clipShape(Capsule())
                             }
                             Spacer()
@@ -208,12 +208,8 @@ struct RAWColorEditorView: View {
         HStack(spacing: 10) {
             Button { onClose() } label: {
                 Image(systemName: "xmark")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.12))
-                    .clipShape(Circle())
             }
+            .buttonStyle(AppleCircleIconStyle())
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -222,19 +218,24 @@ struct RAWColorEditorView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     if let badge = metadata?.badgeText {
-                        Text(badge)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(metadata?.isLibRaw14Bit == true ? Color.orange : Color.cyan)
-                            .clipShape(Capsule())
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(metadata?.isLibRaw14Bit == true ? AppleTheme.cameraGold : Color.white.opacity(0.6))
+                                .frame(width: 5, height: 5)
+                            Text(badge)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.10))
+                        .clipShape(Capsule())
                     }
                 }
                 if let exif = metadata?.exifSummary, !exif.isEmpty {
                     Text(exif)
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.white.opacity(0.5))
                 }
             }
 
@@ -272,9 +273,12 @@ struct RAWColorEditorView: View {
                     Label("重置为原片", systemImage: "arrow.counterclockwise")
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.title3)
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(Circle())
             }
 
             Button {
@@ -282,23 +286,22 @@ struct RAWColorEditorView: View {
             } label: {
                 if isExporting {
                     ProgressView()
-                        .tint(.white)
-                        .frame(width: 68, height: 32)
+                        .tint(.black)
+                        .frame(width: 56, height: 16)
                 } else {
-                    Text("保存成片")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.blue)
-                        .clipShape(Capsule())
+                    Text("保存")
+                        .font(.caption.weight(.semibold))
                 }
             }
+            .buttonStyle(AppleGlassPillStyle(highlighted: true))
             .disabled(previewImage == nil || isExporting)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color(white: 0.08))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(AppleTheme.studioDeck)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(AppleTheme.darkHairline).frame(height: 0.5)
+        }
     }
 
     // MARK: - Bottom Grading Deck
@@ -357,11 +360,11 @@ struct RAWColorEditorView: View {
                         } label: {
                             Text(preset.rawValue)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(selected ? .black : .white)
+                                .foregroundStyle(selected ? .black : .white.opacity(0.88))
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(selected ? Color.orange : Color.white.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .padding(.vertical, 9)
+                                .background(selected ? Color.white : AppleTheme.studioChip)
+                                .clipShape(Capsule())
                         }
                     }
                 }
@@ -534,20 +537,20 @@ struct RAWColorEditorView: View {
         range: ClosedRange<Double>,
         display: String
     ) -> some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 3) {
             HStack {
                 Text(title)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.8))
                 Spacer()
                 Text(display)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.orange)
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(AppleTheme.cameraGold)
             }
             Slider(value: value, in: range)
-                .tint(.orange)
+                .tint(.white)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
     }
 
     // MARK: - Loading, Rendering & Exporting
