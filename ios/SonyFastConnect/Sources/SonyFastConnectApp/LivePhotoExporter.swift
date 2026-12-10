@@ -212,12 +212,18 @@ actor LivePhotoExporter {
         let targetClips = normalizedClips(for: request)
         for clip in targetClips {
             let asset = AVURLAsset(url: clip.url)
+            let assetDuration = try await asset.load(.duration).seconds
+            guard assetDuration > 0.05 else {
+                throw NSError(domain: "LivePhotoExporter", code: -15, userInfo: [NSLocalizedDescriptionKey: "视频时长过短，无法生成预览"])
+            }
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
-            gen.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
-            gen.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
-            let sampleSec = clip.startSeconds + request.durationSeconds * request.coverPositionRatio
-            let time = CMTime(seconds: max(0, sampleSec), preferredTimescale: 600)
+            // Nearest-frame tolerance avoids noImageAtTime failures at clip edges.
+            gen.requestedTimeToleranceBefore = .positiveInfinity
+            gen.requestedTimeToleranceAfter = .positiveInfinity
+            let rawSample = clip.startSeconds + request.durationSeconds * request.coverPositionRatio
+            let sampleSec = min(max(0, rawSample), max(0, assetDuration - 0.05))
+            let time = CMTime(seconds: sampleSec, preferredTimescale: 600)
             let (cg, _) = try await gen.image(at: time)
             clipImages.append(CIImage(cgImage: cg))
         }
@@ -234,6 +240,115 @@ actor LivePhotoExporter {
             throw NSError(domain: "LivePhotoExporter", code: -1, userInfo: [NSLocalizedDescriptionKey: "预览帧渲染失败"])
         }
         return UIImage(cgImage: outCG)
+    }
+
+    /// Renders a short muted preview movie (~720p) through the same compositing path as export,
+    /// so the studio can play the Live Photo result back inside the app.
+    func renderPreviewMovie(request: LivePhotoExportRequest) async throws -> URL {
+        let clips = normalizedClips(for: request)
+        guard !clips.isEmpty else {
+            throw NSError(domain: "LivePhotoExporter", code: -12, userInfo: [NSLocalizedDescriptionKey: "请先选择至少一段视频"])
+        }
+
+        let previewScale = min(1.0, 720.0 / max(request.outputSize.width, request.outputSize.height))
+        func evenDimension(_ v: CGFloat) -> Int {
+            let scaled = v * previewScale
+            return max(2, Int((scaled / 2).rounded()) * 2)
+        }
+        let width = evenDimension(request.outputSize.width)
+        let height = evenDimension(request.outputSize.height)
+        let canvasSize = CGSize(width: CGFloat(width), height: CGFloat(height))
+
+        let fps: Int32 = 30
+        let duration = max(1.5, min(5.0, request.durationSeconds))
+        let totalFrames = max(15, Int((duration * Double(fps)).rounded()))
+
+        var readers: [ClipFrameReader] = []
+        for clip in clips {
+            readers.append(try await ClipFrameReader(url: clip.url, startSeconds: clip.startSeconds, durationSeconds: duration))
+        }
+        defer { for r in readers { r.cancel() } }
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sfc-live-preview-\(UUID().uuidString).mov")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        defer {
+            if writer.status != .completed {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        let bitRate = max(2_000_000, Int(Double(width * height) * 3.0))
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: bitRate,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
+            ]
+        ])
+        videoInput.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height
+            ]
+        )
+        writer.add(videoInput)
+        guard writer.startWriting() else {
+            throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -13, userInfo: [NSLocalizedDescriptionKey: "无法启动预览写入器"])
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let canvasRect = CGRect(origin: .zero, size: canvasSize)
+        for frameIdx in 0..<totalFrames {
+            try Task.checkCancellation()
+            let relSec = Double(frameIdx) / Double(fps)
+            let pts = CMTime(value: CMTimeValue(frameIdx), timescale: fps)
+
+            var frameImages: [CIImage] = []
+            for reader in readers {
+                if let img = reader.frame(atRelativeSeconds: relSec) {
+                    frameImages.append(img)
+                }
+            }
+            guard !frameImages.isEmpty else { continue }
+
+            let composed = composeFrame(
+                images: frameImages,
+                layout: request.layout,
+                borderStyle: request.borderStyle,
+                canvasSize: canvasSize,
+                colorLook: request.colorLook
+            )
+
+            while !videoInput.isReadyForMoreMediaData {
+                if writer.status == .failed {
+                    throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -14, userInfo: [NSLocalizedDescriptionKey: "预览视频写入失败"])
+                }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            guard let pool = adaptor.pixelBufferPool else {
+                throw NSError(domain: "LivePhotoExporter", code: -5, userInfo: [NSLocalizedDescriptionKey: "无法分配 GPU 帧缓冲区"])
+            }
+            var pixelBuffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
+            guard let pb = pixelBuffer else { continue }
+            ciContext.render(composed, to: pb, bounds: canvasRect, colorSpace: displayP3)
+            adaptor.append(pb, withPresentationTime: pts)
+        }
+
+        videoInput.markAsFinished()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writer.finishWriting { continuation.resume() }
+        }
+        guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: url)
+            throw writer.error ?? NSError(domain: "LivePhotoExporter", code: -14, userInfo: [NSLocalizedDescriptionKey: "预览视频写入失败"])
+        }
+        return url
     }
 
     /// Exports and saves a genuine Apple Live Photo to the iPhone Photos library.

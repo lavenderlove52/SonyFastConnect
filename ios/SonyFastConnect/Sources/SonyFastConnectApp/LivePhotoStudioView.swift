@@ -72,7 +72,11 @@ struct LivePhotoStudioView: View {
     // Preview & Export
     @State private var selectedTab: LiveStudioTab = .clips
     @State private var previewImage: UIImage?
+    @State private var previewPlayer: AVPlayer?
+    @State private var previewMovieURL: URL?
+    @State private var isRenderingPreview: Bool = false
     @State private var previewTask: Task<Void, Never>?
+    @State private var showFramePicker: Bool = false
     @State private var isExporting: Bool = false
     @State private var exportProgress: Double = 0
     @State private var statusMessage: String?
@@ -133,6 +137,36 @@ struct LivePhotoStudioView: View {
                 showStatus("导入 LUT 失败：\(err.localizedDescription)")
             }
         }
+        .fullScreenCover(isPresented: $showFramePicker) {
+            if let url = activeSlot.url {
+                VideoFramePickerView(
+                    videoURL: url,
+                    totalDuration: activeSlot.totalDuration,
+                    initialStart: activeSlot.startSeconds,
+                    liveDuration: durationSeconds,
+                    initialCoverRatio: coverRatio,
+                    onApply: { start, cover in
+                        let idx = min(activeSlotIndex, slots.count - 1)
+                        slots[idx].startSeconds = start
+                        coverRatio = cover
+                        showFramePicker = false
+                        schedulePreview()
+                    },
+                    onClose: { showFramePicker = false }
+                )
+            }
+        }
+        .onDisappear {
+            previewPlayer?.pause()
+            previewPlayer = nil
+            previewTask?.cancel()
+            removePreviewMovie()
+        }
+        .onAppear {
+            if buildRequest() != nil {
+                schedulePreview()
+            }
+        }
     }
 
     // MARK: - Top Bar
@@ -183,7 +217,12 @@ struct LivePhotoStudioView: View {
 
     private var previewCanvas: some View {
         ZStack {
-            if let img = previewImage {
+            if let player = previewPlayer {
+                LoopingVideoPreview(player: player)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .padding(10)
+            } else if let img = previewImage {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFit()
@@ -217,7 +256,7 @@ struct LivePhotoStudioView: View {
             // LIVE badge & export progress overlay
             VStack {
                 HStack {
-                    if previewImage != nil {
+                    if previewImage != nil || previewPlayer != nil {
                         Label("LIVE", systemImage: "livephoto")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(AppleTheme.cameraGold)
@@ -229,6 +268,19 @@ struct LivePhotoStudioView: View {
                     Spacer()
                 }
                 .padding(12)
+
+                if isRenderingPreview && !isExporting {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text("正在生成动态预览...")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.55))
+                    .clipShape(Capsule())
+                }
 
                 Spacer()
 
@@ -382,6 +434,21 @@ struct LivePhotoStudioView: View {
                     }
                 }
                 .padding(.horizontal, 14)
+
+                if activeSlot.url != nil {
+                    Button {
+                        showFramePicker = true
+                    } label: {
+                        Label("精细选帧（逐帧选起点 / 封面）", systemImage: "film")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(AppleTheme.studioChip)
+                            .clipShape(Capsule())
+                    }
+                    .padding(.horizontal, 14)
+                }
 
                 // Start time slider for active slot
                 if activeSlot.url != nil {
@@ -707,14 +774,56 @@ struct LivePhotoStudioView: View {
     @MainActor
     private func schedulePreview() {
         previewTask?.cancel()
-        guard let req = buildRequest() else { return }
+        guard let req = buildRequest() else {
+            previewPlayer?.pause()
+            previewPlayer = nil
+            previewImage = nil
+            removePreviewMovie()
+            isRenderingPreview = false
+            return
+        }
+        isRenderingPreview = true
         previewTask = Task {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !Task.isCancelled else { return }
-            if let img = try? await exporter.renderPreviewComposite(request: req), !Task.isCancelled {
-                self.previewImage = img
+            do {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                let movieURL = try await exporter.renderPreviewMovie(request: req)
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: movieURL)
+                    return
+                }
+                let player = AVPlayer(url: movieURL)
+                player.isMuted = true
+                self.previewPlayer = player
+                self.previewImage = nil
+                self.replacePreviewMovie(with: movieURL)
+                self.isRenderingPreview = false
+            } catch is CancellationError {
+                // A newer request is already rendering.
+            } catch {
+                guard !Task.isCancelled else { return }
+                let fallback = try? await exporter.renderPreviewComposite(request: req)
+                guard !Task.isCancelled else { return }
+                self.previewImage = fallback
+                self.isRenderingPreview = false
+                if fallback == nil {
+                    self.statusMessage = "预览生成失败：\(error.localizedDescription)"
+                }
             }
         }
+    }
+
+    private func replacePreviewMovie(with newURL: URL) {
+        if let old = previewMovieURL, old != newURL {
+            try? FileManager.default.removeItem(at: old)
+        }
+        previewMovieURL = newURL
+    }
+
+    private func removePreviewMovie() {
+        if let old = previewMovieURL {
+            try? FileManager.default.removeItem(at: old)
+        }
+        previewMovieURL = nil
     }
 
     @MainActor
@@ -748,6 +857,60 @@ struct LivePhotoStudioView: View {
                 withAnimation { statusMessage = nil }
             }
         }
+    }
+}
+
+// MARK: - Looping Preview Player
+
+/// Plays the rendered preview movie on a loop inside the canvas.
+private struct LoopingVideoPreview: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PreviewPlayerSurface {
+        let view = PreviewPlayerSurface()
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        context.coordinator.start(player: player)
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewPlayerSurface, context: Context) {
+        guard uiView.playerLayer.player !== player else { return }
+        uiView.playerLayer.player = player
+        context.coordinator.start(player: player)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        private var endObserver: NSObjectProtocol?
+
+        func start(player: AVPlayer) {
+            stop()
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: player.currentItem,
+                queue: .main
+            ) { [weak player] _ in
+                player?.seek(to: .zero)
+                player?.play()
+            }
+            player.play()
+        }
+
+        func stop() {
+            if let endObserver {
+                NotificationCenter.default.removeObserver(endObserver)
+            }
+            endObserver = nil
+        }
+
+        deinit { stop() }
+    }
+
+    final class PreviewPlayerSurface: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 }
 #endif
