@@ -18,6 +18,7 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
     private var availableAPIs: Set<String> = []
     private var connected: Bool = false
     private var rpcID: Int = 1
+    private var accessMode: CameraAccessMode = .unknown
 
     // Cached camera-advertised strings per property code -> encoded Int64 value,
     // so setProperty() sends back the exact string the camera expects.
@@ -96,17 +97,20 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
             }
         }
 
-        // Remote-shoot mode advertises the ScalarWebAPI camera service (control + LiveView).
-        // `Send to Smartphone` (发送到智能手机) only exposes browsing endpoints
-        // (avContent / UPnP ContentDirectory), so the app must treat it as transfer-only.
+        // Remote-shoot mode exposes control APIs; `Send to Smartphone` (发送到智能手机) may
+        // answer JSON-RPC but only with browsing endpoints, so endpoint presence alone is
+        // not enough to call it remote control.
+        let remoteAPIs: Set<String> = ["actTakePicture", "actHalfPressShutter", "startLiveview", "startRecMode"]
+        let hasRemoteControlAPI = availableAPIs.isEmpty || !availableAPIs.isDisjoint(with: remoteAPIs)
         let accessMode: CameraAccessMode
-        if cameraEndpoint != nil {
+        if cameraEndpoint != nil && hasRemoteControlAPI {
             accessMode = .remoteControl
         } else if avContentEndpoint != nil || contentDirectoryURL != nil {
             accessMode = .transferOnly
         } else {
             accessMode = .unknown
         }
+        self.accessMode = accessMode
 
         self.connected = true
         print("[SonyFastConnect][ScalarWebAPI] Connected to \(deviceModel) (camera=\(cameraEndpoint?.absoluteString ?? "nil"), avContent=\(avContentEndpoint?.absoluteString ?? "nil"))")
@@ -133,6 +137,7 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
         systemEndpoint = nil
         contentDirectoryControlURL = nil
         availableAPIs.removeAll()
+        accessMode = .unknown
         wireValueMap.removeAll()
         mediaURLMap.removeAll()
     }
@@ -532,12 +537,20 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
     // MARK: - Private: avContent & UPnP ContentDirectory
 
     private func listContentsViaAVContent() async throws -> [CameraMediaItem] {
-        // Switch camera function to Contents Transfer if needed
-        if availableAPIs.contains("setCameraFunction") {
-            _ = try? await callRPC(service: .camera, method: "setCameraFunction", params: ["Contents Transfer"])
-            try? await Task.sleep(nanoseconds: 300_000_000)
+        // Listing switches the camera to Contents Transfer, which disables remote shooting.
+        // Remember that we changed it and restore the remote function afterwards.
+        let switched = await switchCameraFunction(to: "Contents Transfer")
+        do {
+            let items = try await fetchContentsViaAVContent()
+            if switched { await restoreRemoteShootingFunction() }
+            return items
+        } catch {
+            if switched { await restoreRemoteShootingFunction() }
+            throw error
         }
+    }
 
+    private func fetchContentsViaAVContent() async throws -> [CameraMediaItem] {
         let sourcesResult = try await callRPC(
             service: .avContent,
             method: "getSourceList",
@@ -599,6 +612,34 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
             startIdx += entries.count
         }
         return items
+    }
+
+    @discardableResult
+    private func switchCameraFunction(to function: String) async -> Bool {
+        guard availableAPIs.contains("setCameraFunction") else { return false }
+        do {
+            _ = try await callRPC(service: .camera, method: "setCameraFunction", params: [function])
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Restores remote shooting after a Contents Transfer listing so shutter/AF/LiveView keep working.
+    private func restoreRemoteShootingFunction() async {
+        guard accessMode == .remoteControl else { return }
+        _ = try? await callRPC(service: .camera, method: "setCameraFunction", params: ["Remote Shooting"])
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        await refreshAvailableAPIs()
+    }
+
+    private func refreshAvailableAPIs() async {
+        if let apiResult = try? await callRPC(service: .camera, method: "getAvailableApiList", params: []),
+           let outer = apiResult as? [Any],
+           let list = outer.first as? [String] {
+            availableAPIs = Set(list)
+        }
     }
 
     private func listContentsViaUPnP(controlURL: URL) async throws -> [CameraMediaItem] {
@@ -765,10 +806,15 @@ public actor SonyScalarWebAPIClient: SonyCameraClient {
         guard let (data, resp) = try? await urlSession.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["result"] != nil || json["error"] != nil else {
+              let result = json["result"] as? [Any] else {
             return false
         }
-        return true
+        // A JSON-RPC error reply (for example "Not Available Now") is not proof that the
+        // camera service supports remote control. Require the advertised API list to include
+        // a remote-shooting method; an empty/unknown shape keeps the legacy behavior.
+        guard let list = result.first as? [String], !list.isEmpty else { return true }
+        let remoteAPIs: Set<String> = ["actTakePicture", "actHalfPressShutter", "startLiveview", "startRecMode"]
+        return !Set(list).isDisjoint(with: remoteAPIs)
     }
 
     private func fetchEventArray() async throws -> [Any] {

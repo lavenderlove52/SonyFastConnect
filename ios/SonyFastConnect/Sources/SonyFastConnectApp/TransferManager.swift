@@ -140,11 +140,13 @@ final class BatchTransferManager: ObservableObject {
         return dir
     }
 
-    /// Stable per-media partial path (slot + file ID + name) so a transfer can resume after
-    /// interruption or relaunch. Scalar backends report unstable item ids, so those id fields
-    /// are deliberately left out of the key.
+    /// Stable per-media partial path. The key includes size and capture time so a partial
+    /// from a different file that reuses slot/fileID/name (card swap or format) is not
+    /// mistaken for this file's prefix. Scalar backends report unstable item ids, so those
+    /// id fields are deliberately left out of the key.
     private static func partialURL(for item: CameraMediaItem) -> URL {
-        let key = "\(item.slot)-\(item.fileID)-\(item.displayFileName)"
+        let capturedAt = item.createdAt.map { String(Int64($0.timeIntervalSince1970)) } ?? "unknown"
+        let key = "\(item.slot)-\(item.fileID)-\(item.sizeBytes)-\(capturedAt)-\(item.displayFileName)"
         var hash: UInt64 = 14695981039346656037
         for byte in key.utf8 {
             hash ^= UInt64(byte)
@@ -261,6 +263,11 @@ final class BatchTransferManager: ObservableObject {
     }
 
     func cancel() {
+        // Reset the in-flight item here: cancel() replaces batchID, so the task's own
+        // cancellation handler can no longer write queue state.
+        if let idx = queue.firstIndex(where: { $0.state == .downloading }) {
+            queue[idx].state = .pending
+        }
         batchID = UUID()
         runTask?.cancel()
         runTask = nil
@@ -385,9 +392,12 @@ final class BatchTransferManager: ObservableObject {
                         gps: gpsLoc,
                         album: appAlbum
                     )
-                    guard myBatch == batchID else { return }
+                    // The save already landed in Photos; record it and drop the partial even
+                    // if the batch was cancelled while save was in flight, otherwise the next
+                    // run would import a duplicate.
                     try? FileManager.default.removeItem(at: partialURL)
                     indexStore.markImported(item)
+                    guard myBatch == batchID else { return }
                     queue[idx].state = .done
                     savedCount += 1
                 } catch is CancellationError {

@@ -1,6 +1,6 @@
 # 「发送到智能手机」模式支持：遗留问题与验证清单
 
-> 状态：Draft，等待 Xcode 构建与真机验证
+> 状态：Draft，模式判定已按代码评审修复，等待 Xcode 构建与真机验证
 > 最后更新：2026-12-10
 > 范围：iOS App 对相机「发送到智能手机」（传输模式）与「遥控拍摄 / 使用智能手机控制」（遥控模式）的区分支持
 
@@ -18,16 +18,24 @@
 | 文件 | 改动 | 状态 |
 |---|---|---|
 | `ios/SonyFastConnect/Sources/SonyProtocolCore/CameraConnectionConfig.swift` | 新增 `CameraAccessMode`（`.remoteControl` / `.transferOnly` / `.unknown`）；`CameraDeviceSummary` 增加 `accessMode` 字段，默认 `.unknown` | 已改，未编译 |
-| `ios/SonyFastConnect/Sources/SonyProtocolCore/SonyScalarWebAPIClient.swift` | 连接后按发现到的服务判定：有 camera 服务 → 遥控；仅有 avContent / UPnP ContentDirectory → 传输 | 已改，未编译 |
+| `ios/SonyFastConnect/Sources/SonyProtocolCore/SonyScalarWebAPIClient.swift` | 连接时按 API 列表判定模式：包含远程拍摄 API → 遥控；仅有 avContent / UPnP ContentDirectory → 传输；列图切到 `Contents Transfer` 后自动恢复 `Remote Shooting` | 已改，未编译 |
 | `ios/SonyFastConnect/Sources/SonyProtocolCore/PTPIPSession.swift` | A7M5 / 直连 PTP/IP 连接成功暂固定返回 `.remoteControl` | 已改，未编译 |
 | `ios/SonyFastConnect/Sources/SonyFastConnectApp/ContentView.swift` | 连接成功状态显示模式；设备卡片模式徽标；传输模式下遥控快捷入口置灰；未发现/失败提示覆盖两种相机模式；首次连接引导补充模式区别 | 已改，未编译 |
 | `ios/SonyFastConnect/Sources/SonyFastConnectApp/RemoteControlView.swift` | 新增 `accessMode` 入参；传输模式下禁用全部控制、不自动开取景、显示切换提示卡片 | 已改，未编译 |
 
 判定规则摘要：
 
-- α6400 / ScalarWebAPI：`cameraEndpoint != nil` → `.remoteControl`；否则若有 `avContentEndpoint` 或 `contentDirectoryURL` → `.transferOnly`。
+- α6400 / ScalarWebAPI：`getAvailableApiList` 包含远程拍摄 API（`actTakePicture` / `actHalfPressShutter` / `startLiveview` / `startRecMode`）→ `.remoteControl`；取不到 API 列表时退回 endpoint 判断；仅有 avContent / UPnP ContentDirectory → `.transferOnly`。
 - A7M5 / PTP/IP：连接成功即 `.remoteControl`（未区分功能模式）。
 - 模式未知时 UI 不显示徽标，行为与改动前一致。
+
+### 2.1 代码评审后的修复（2026-12-10）
+
+| 编号 | 修复 | 位置 |
+|---|---|---|
+| M1 | `accessMode` 判定不再只看 endpoint，要求 API 列表包含远程拍摄方法；取不到列表才退回旧逻辑 | `SonyScalarWebAPIClient.connect` |
+| M2 | 回退探活不再把 JSON-RPC 错误响应（如 "Not Available Now"）当作 camera 服务存在 | `SonyScalarWebAPIClient.probeCameraJSONRPC` |
+| M3 | 列图切到 `Contents Transfer` 后，遥控模式连接会在结束（含异常路径）时恢复 `Remote Shooting` 并刷新 API 列表 | `SonyScalarWebAPIClient.listContentsViaAVContent` |
 
 ## 3. 当前阻塞：无法连接相机
 
@@ -62,7 +70,7 @@
 | 编号 | 严重度 | 问题 | 影响 | 待办 |
 |---|---|---|---|---|
 | L1 | P0 | A7M5「发送到智能手机」模式未验证，PTP/IP 路径固定判为遥控模式 | 若该模式不启动 SSH/PTP/IP，则表现为"无法连接"；若启动但拒绝遥控，App 会误判为遥控模式，不显示传输提示，操作时才报错 | 真机确认该模式下的端口与凭据；必要时增加连接后能力探测 |
-| L2 | P0 | α6400 模式判定基于"是否发现 camera 服务"的启发式，未真机确认 | 「发送到智能手机」若仍广告 camera 服务会误判为遥控；遥控模式若服务发现失败会误判为传输 | 分别在两种相机菜单下抓取 `dd.xml` 与端口状态 |
+| L2 | P0 | α6400 模式判定已从"是否发现 camera 服务"改为"API 列表是否包含远程拍摄方法"（M1/M2），但真机行为未确认 | 传输模式若仍返回带远程 API 的列表会误判为遥控；遥控模式若 API 列表获取失败且无 content 端点会误判 | 分别在两种相机菜单下抓取 `dd.xml`、`getAvailableApiList` 返回与端口状态 |
 | L3 | P1 | UPnP ContentDirectory 的列表 / 下载 fallback 仅在代码层面存在 | 传输模式下列表或下载可能为空 / 失败，尚未实机验证 | 在 α6400 传输模式下验证相册列表、缩略图与原图下载 |
 | L4 | P1 | 相机「在相机上选择」子模式只暴露已勾选照片 | App 未识别该子模式，用户可能误以为照片丢失 | 文档提示；或连接后提示"仅显示相机上已选择的照片" |
 | L5 | P1 | 传输模式下 App 回到前台仍会调用 `fetchProperties()`（`ContentView` 场景生命周期逻辑） | 预期失败但被静默吞掉，可能产生无意义日志或状态抖动 | 传输模式下跳过属性刷新 |
@@ -71,6 +79,7 @@
 | L8 | P2 | 工作区原有未提交的断点续传改动（`TransferManager.swift`、`AutoSonyCameraClient.swift`、`CameraConnectionConfig.swift`、`PTPIPSession.swift`）与本次改动混在一起 | 提交评审时难以区分两类改动 | 提交前按功能拆分 diff / commit |
 | L9 | P2 | A7M5 在热点 / 路由器拓扑下的传输模式 IP 与凭据未验证 | 热点连接下的模式判定与可达性未知 | 在 iPhone 热点下分别验证遥控与传输模式 |
 | L10 | P2 | `SonyScalarWebAPIClient.isSessionAlive()` 仅返回 `connected` 标志 | 传输会话断开后 UI 可能延迟发现 | 视需要增加真实探活 |
+| L11 | P1 | 列图后恢复 `Remote Shooting` 的时序与真机效果未验证（M3） | 若相机不接受恢复指令或耗时较长，从相册返回遥控页后快门/取景仍可能短时失败 | 真机验证：打开相册 → 返回遥控 → 快门/取景；必要时在遥控页进入时重试恢复 |
 
 ## 5. 真机验证清单（相机可用后）
 
@@ -80,7 +89,8 @@
 - [ ] 「发送到智能手机」模式连接：模式徽标应为「传输模式」（橙），相册可列出照片、预览、下载原图。
 - [ ] 传输模式下打开「遥控」Tab：不应自动开取景，控制区禁用，显示切换提示。
 - [ ] 传输模式下「遥控与实时取景」快捷入口置灰。
-- [ ] 记录两种模式下的 `dd.xml` 内容与开放端口，确认 L2。
+- [ ] 遥控模式连接后打开「相册」再返回「遥控」，快门/取景仍可用（M3 / L11）。
+- [ ] 记录两种模式下的 `dd.xml` 内容、`getAvailableApiList` 返回与开放端口，确认 L2。
 
 ### 5.2 A7M5 / Creators' App 世代
 
@@ -106,3 +116,4 @@
 | 日期 | 内容 |
 |---|---|
 | 2026-12-10 | 初稿：记录三步改动、当前连接阻塞、10 项遗留问题与真机验证清单 |
+| 2026-12-10 | 代码评审后更新：记录 M1–M3 模式判定修复、更新 L2、新增 L11 与相册返回遥控验证项 |
