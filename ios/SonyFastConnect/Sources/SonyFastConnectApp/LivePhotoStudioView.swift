@@ -96,25 +96,27 @@ struct LivePhotoStudioView: View {
 
     var body: some View {
         ZStack {
-            VStack(spacing: 0) {
-                topBar
-                previewCanvas
-                bottomDeck
-            }
+            Color.black.ignoresSafeArea()
+            previewCanvas
         }
-        .background(Color.black.ignoresSafeArea())
+        .safeAreaInset(edge: .top, spacing: 0) {
+            topBar
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            bottomDeck
+        }
         .preferredColorScheme(.dark)
-        .onChange(of: pickerItem) { _, newItem in
+        .onChange(of: pickerItem) { newItem in
             guard let newItem else { return }
             Task {
                 await loadPickedVideo(newItem, intoSlot: activeSlotIndex)
                 pickerItem = nil
             }
         }
-        .onChange(of: layoutMode) { _, _ in schedulePreview() }
-        .onChange(of: borderStyle) { _, _ in schedulePreview() }
-        .onChange(of: resolutionPreset) { _, _ in schedulePreview() }
-        .onChange(of: durationSeconds) { _, newDuration in
+        .onChange(of: layoutMode) { _ in schedulePreview() }
+        .onChange(of: borderStyle) { _ in schedulePreview() }
+        .onChange(of: resolutionPreset) { _ in schedulePreview() }
+        .onChange(of: durationSeconds) { newDuration in
             for i in slots.indices where slots[i].url != nil {
                 let maxS = max(0, slots[i].totalDuration - newDuration)
                 if slots[i].startSeconds > maxS {
@@ -123,11 +125,11 @@ struct LivePhotoStudioView: View {
             }
             schedulePreview()
         }
-        .onChange(of: selectedLook) { _, _ in schedulePreview() }
-        .onChange(of: slots) { _, _ in schedulePreview() }
+        .onChange(of: selectedLook) { _ in schedulePreview() }
+        .onChange(of: slots) { _ in schedulePreview() }
         .fileImporter(
             isPresented: $showLUTImporter,
-            allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data],
+            allowedContentTypes: [UTType(filenameExtension: "cube"), .plainText, .data].compactMap { $0 },
             allowsMultipleSelection: false
         ) { result in
             switch result {
@@ -164,7 +166,7 @@ struct LivePhotoStudioView: View {
                     },
                     onClose: { showFramePicker = false }
                 )
-                .presentationBackground(Color.black)
+                .darkPresentationBackground()
             }
         }
         .onDisappear {
@@ -174,6 +176,8 @@ struct LivePhotoStudioView: View {
                 previewTask?.cancel()
                 isRenderingPreview = false
                 removePreviewMovie()
+                let liveVideosDir = FileManager.default.temporaryDirectory.appendingPathComponent("sfc-live-videos", isDirectory: true)
+                try? FileManager.default.removeItem(at: liveVideosDir)
             }
         }
         .onAppear {
@@ -223,7 +227,7 @@ struct LivePhotoStudioView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(AppleTheme.studioDeck)
+        .background(AppleTheme.studioDeck.ignoresSafeArea(edges: .top))
         .overlay(alignment: .bottom) {
             Rectangle().fill(AppleTheme.darkHairline).frame(height: 0.5)
         }
@@ -303,7 +307,7 @@ struct LivePhotoStudioView: View {
                 if isExporting {
                     VStack(spacing: 6) {
                         ProgressView(value: exportProgress)
-                            .tint(.yellow)
+                            .tint(AppleTheme.cameraGold)
                         Text(statusMessage ?? "正在渲染...")
                             .font(.caption2)
                             .foregroundStyle(.white)
@@ -469,16 +473,20 @@ struct LivePhotoStudioView: View {
 
                 // Start time slider for active slot
                 if activeSlot.url != nil {
-                    let maxStart = max(0.1, activeSlot.totalDuration - durationSeconds)
+                    let rawMaxStart = activeSlot.totalDuration - durationSeconds
+                    let canScrub = rawMaxStart > 0.05
+                    let maxStart = max(0.05, rawMaxStart)
                     studioSlider(
                         title: "\(layoutMode == .threePanelVertical ? activeSlot.title : "剪切")起点",
                         value: Binding(
-                            get: { min(slots[activeSlotIndex].startSeconds, maxStart) },
-                            set: { slots[activeSlotIndex].startSeconds = $0 }
+                            get: { canScrub ? min(slots[activeSlotIndex].startSeconds, maxStart) : 0 },
+                            set: { if canScrub { slots[activeSlotIndex].startSeconds = $0 } }
                         ),
                         range: 0...maxStart,
                         display: String(format: "%.1fs / %.1fs", slots[activeSlotIndex].startSeconds, activeSlot.totalDuration)
                     )
+                    .disabled(!canScrub)
+                    .opacity(canScrub ? 1.0 : 0.45)
                 }
 
                 // Live duration & cover frame sliders
@@ -525,13 +533,18 @@ struct LivePhotoStudioView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.9))
                     Spacer()
-                    Button("导入 .cube") {
+                    Button {
                         showLUTImporter = true
+                    } label: {
+                        Label("导入 .cube", systemImage: "plus")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(AppleTheme.studioChip)
+                            .clipShape(Capsule())
                     }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
 

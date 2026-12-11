@@ -478,7 +478,13 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         guard code == PTPResponseCode.ok.rawValue else {
             throw PTPIPError.responseError(operation: PTPOperationCode.sonyGetAllExtProps.rawValue, code: code)
         }
-        return SonyPropertyCodec.parseAllProperties(from: data)
+        let parsed = SonyPropertyCodec.parseAllProperties(from: data)
+        if let look = parsed[SonyPropertyCode.creativeLook.rawValue] {
+            print("[SonyFastConnect][Props] CreativeLook 0xD0FA type=\(look.dataType) writable=\(look.writable) enabled=\(look.enabled) cur=\(look.currentInt) count=\(look.settableValues.count)")
+        } else if let legacy = parsed[SonyPropertyCode.legacyCreativeStyle.rawValue] {
+            print("[SonyFastConnect][Props] LegacyStyle 0xD21B type=\(legacy.dataType) writable=\(legacy.writable) enabled=\(legacy.enabled) cur=\(legacy.currentInt) count=\(legacy.settableValues.count)")
+        }
+        return parsed
     }
 
     /// Writes a Sony extended device property value via 0x9205.
@@ -545,9 +551,9 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
     }
 
     /// Sends one S1/S2 shutter sequence via Sony 0x9207:
-    /// 1. Half-press S1 and poll camera AF indication (0xD213) up to 700ms so Sony AF locks cleanly
+    /// 1. Half-press S1 and wait briefly (up to 350ms) for camera AF lock (0xD213) without blocking when already focused
     /// 2. Brief 15ms S2 pulse to prevent accidental multi-shot bursts even in continuous drive mode
-    /// 3. Release S2, pause 200ms, release S1. Never auto-retries on failure.
+    /// 3. Release S2, pause 50ms, release S1. Never auto-retries on failure.
     public func triggerSingleShutter() async throws {
         guard sessionOpen else { throw PTPIPError.notConnected }
         guard !controlSequenceBusy else {
@@ -558,7 +564,7 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
 
         try await sendSonyControl(.shutterS1HalfPress, value: 2)
         do {
-            _ = await pollAutofocusIndication(maxWaitMS: 700)
+            _ = await pollAutofocusIndication(maxWaitMS: 350, pollIntervalMS: 65, doFinalFullFetch: false)
             try await sendSonyControl(.shutterS2FullPress, value: 2)
             do {
                 try await Task.sleep(nanoseconds: 15_000_000)
@@ -567,12 +573,26 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
                 try? await sendSonyControl(.shutterS2FullPress, value: 1)
                 throw error
             }
-            try await Task.sleep(nanoseconds: 200_000_000)
+            try await Task.sleep(nanoseconds: 50_000_000)
             try await sendSonyControl(.shutterS1HalfPress, value: 1)
         } catch {
             try? await sendSonyControl(.shutterS1HalfPress, value: 1)
             throw error
         }
+    }
+
+    /// Holds or releases shutter S1 half-press (`0xD2C1`) so Sony's Real-time Eye AF & Subject Tracking stay actively locked.
+    public func setAutofocusHold(_ active: Bool) async throws {
+        guard sessionOpen else { throw PTPIPError.notConnected }
+        try await sendSonyControl(.shutterS1HalfPress, value: active ? 2 : 1)
+    }
+
+    /// Cancels active Remote Touch Tracking (`0xD2E5`).
+    public func cancelTouchTracking() async throws {
+        guard sessionOpen else { throw PTPIPError.notConnected }
+        try await sendSonyControl(.remoteTouchCancel, value: 2)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        try? await sendSonyControl(.remoteTouchCancel, value: 1)
     }
 
     /// Half-presses shutter S1 and verifies camera autofocus status via Sony prop 0xD213.
@@ -589,7 +609,7 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
     private func runAutofocusUnlocked() async throws -> AutofocusResult {
         try await sendSonyControl(.shutterS1HalfPress, value: 2)
         do {
-            let result = await pollAutofocusIndication(maxWaitMS: 900)
+            let result = await pollAutofocusIndication(maxWaitMS: 750, pollIntervalMS: 90, doFinalFullFetch: true)
             try await sendSonyControl(.shutterS1HalfPress, value: 1)
             return result
         } catch {
@@ -598,11 +618,16 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         }
     }
 
-    private func pollAutofocusIndication(maxWaitMS: Int) async -> AutofocusResult {
+    private func pollAutofocusIndication(
+        maxWaitMS: Int,
+        pollIntervalMS: Int = 100,
+        doFinalFullFetch: Bool = true
+    ) async -> AutofocusResult {
         let deadline = Date().addingTimeInterval(Double(maxWaitMS) / 1000.0)
+        let sleepNS = UInt64(max(30, pollIntervalMS)) * 1_000_000
         var lastVal: Int64 = 1
         while Date() < deadline {
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(nanoseconds: sleepNS)
             if let (data, code) = try? await performOperation(.sonyGetAllExtProps, parameters: [1]),
                code == PTPResponseCode.ok.rawValue {
                 let changed = SonyPropertyCodec.parseAllProperties(from: data)
@@ -617,6 +642,7 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
                 }
             }
         }
+        guard doFinalFullFetch else { return .unknown(lastVal) }
         // Final full check if changed-only didn't report it
         if let props = try? await fetchProperties(),
            let ind = props[SonyPropertyCode.focusIndication.rawValue]?.currentInt {
@@ -997,12 +1023,14 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
             switch ptpErr {
             case .transportClosed, .invalidPacketLength, .unexpectedPacketType:
                 sessionOpen = false
+                transportFailed = true
             default:
                 break
             }
             throw ptpErr
         } catch {
             sessionOpen = false
+            transportFailed = true
             throw error
         }
     }

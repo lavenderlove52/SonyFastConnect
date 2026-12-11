@@ -134,6 +134,16 @@ public actor AutoSonyCameraClient: SonyCameraClient {
         try await backend.adjustManualFocus(steps: steps)
     }
 
+    public func setAutofocusHold(_ active: Bool) async throws {
+        guard let backend else { throw PTPIPError.notConnected }
+        try await backend.setAutofocusHold(active)
+    }
+
+    public func cancelTouchTracking() async throws {
+        guard let backend else { throw PTPIPError.notConnected }
+        try await backend.cancelTouchTracking()
+    }
+
     public func toggleMovieRecording() async throws {
         guard let backend else { throw PTPIPError.notConnected }
         try await backend.toggleMovieRecording()

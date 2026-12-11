@@ -146,7 +146,11 @@ public protocol SonyCameraClient: Sendable {
     func openLiveViewStream() async throws -> SonyLiveViewStream
     func triggerSingleShutter() async throws
     func triggerAutofocus() async throws -> AutofocusResult
+    /// Holds or releases S1 half-press (`0xD2C1`) so Real-time Eye AF / Subject Tracking stays live while composing.
+    func setAutofocusHold(_ active: Bool) async throws
     func touchFocus(normalizedX: Double, normalizedY: Double) async throws -> AutofocusResult
+    /// Cancels active Remote Touch Tracking (`0xD2E5`).
+    func cancelTouchTracking() async throws
     func adjustManualFocus(steps: Int16) async throws
     func toggleMovieRecording() async throws
     /// Cheap local check (no network I/O) of whether the PTP/IP session is still believed alive.
@@ -162,4 +166,7 @@ public extension SonyCameraClient {
     func downloadOriginal(item: CameraMediaItem, destinationURL: URL, resumeFromByteOffset: UInt64) async throws -> String {
         try await downloadOriginal(item: item, destinationURL: destinationURL)
     }
+
+    func setAutofocusHold(_ active: Bool) async throws {}
+    func cancelTouchTracking() async throws {}
 }

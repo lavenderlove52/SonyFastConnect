@@ -42,6 +42,7 @@ public enum SonyControlCode: UInt32, Sendable {
     case manualFocusStep    = 0xD2D1
     case afAreaPosition     = 0xD2DC
     case remoteTouch        = 0xD2E4
+    case remoteTouchCancel  = 0xD2E5
 }
 
 /// Standard PTP response codes.

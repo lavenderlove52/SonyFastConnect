@@ -12,7 +12,8 @@ public enum SonyPropertyCode: UInt16, CaseIterable, Sendable {
     case focusArea        = 0xD22C
     case focusIndication  = 0xD213
     case batteryLevel     = 0xD218
-    case creativeLook     = 0xD21B
+    case creativeLook     = 0xD0FA
+    case legacyCreativeStyle = 0xD21B
     case pictureEffect    = 0xD21C
     case recordingState   = 0xD21D
     case liveViewURL      = 0xD278
@@ -29,8 +30,9 @@ public enum SonyPropertyCode: UInt16, CaseIterable, Sendable {
         case .focusArea:       return "AF Area"
         case .focusIndication: return "AF Status"
         case .batteryLevel:    return "Battery"
-        case .creativeLook:    return "Look / Filter"
-        case .pictureEffect:   return "Effect"
+        case .creativeLook:        return "Look / Filter"
+        case .legacyCreativeStyle: return "Creative Style"
+        case .pictureEffect:       return "Effect"
         case .recordingState:  return "Recording"
         case .liveViewURL:     return "LiveView URL"
         }
@@ -50,6 +52,18 @@ public struct SonyDeviceProperty: Sendable, Equatable, Identifiable {
 
     public var isInteractive: Bool {
         writable && enabled == 1 && !settableValues.isEmpty
+    }
+
+    public func withCurrentInt(_ newValue: Int64) -> SonyDeviceProperty {
+        SonyDeviceProperty(
+            code: code,
+            dataType: dataType,
+            writable: writable,
+            enabled: enabled,
+            currentInt: newValue,
+            currentString: currentString,
+            settableValues: settableValues
+        )
     }
 
     public func formattedCurrentValue() -> String {
@@ -157,19 +171,25 @@ public struct SonyDeviceProperty: Sendable, Equatable, Identifiable {
             default:     return "状态 \(value)"
             }
 
-        case SonyPropertyCode.creativeLook.rawValue:
-            switch UInt16(truncatingIfNeeded: value) {
-            case 0x0001: return "ST (Standard)"
-            case 0x0002: return "PT (Portrait)"
-            case 0x0003: return "NT (Neutral)"
-            case 0x0004: return "VV (Vivid)"
-            case 0x0005: return "VV2"
-            case 0x0006: return "FL (Film)"
-            case 0x0007: return "IN (Instant)"
-            case 0x0008: return "SH (Soft High)"
-            case 0x0009: return "BW (Mono)"
-            case 0x000A: return "SE (Sepia)"
-            default:     return String(format: "Look 0x%04X", UInt16(truncatingIfNeeded: value))
+        case SonyPropertyCode.creativeLook.rawValue, SonyPropertyCode.legacyCreativeStyle.rawValue:
+            let raw = UInt16(truncatingIfNeeded: value)
+            switch raw {
+            case 0x0001: return "ST 标准"
+            case 0x0002: return "PT 人像"
+            case 0x0003: return "NT 中性"
+            case 0x0004: return "VV 鲜明"
+            case 0x0005: return "VV2 鲜明2"
+            case 0x0006: return "FL 胶片"
+            case 0x0007: return "IN 氛围"
+            case 0x0008: return "SH 柔和"
+            case 0x0009: return "BW 黑白"
+            case 0x000A: return "SE 怀旧"
+            case 0x000B: return "FL2 胶片2"
+            case 0x000C: return "FL3 胶片3"
+            case 0x0101...0x0106:
+                return "自定义 \(raw - 0x0100)"
+            default:
+                return String(format: "Look 0x%04X", raw)
             }
 
         default:

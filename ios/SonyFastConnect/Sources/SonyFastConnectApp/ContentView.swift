@@ -120,7 +120,7 @@ public struct ContentView: View {
                 }
             }
         }
-        .onChange(of: scenePhase) { _, newPhase in
+        .onChange(of: scenePhase) { newPhase in
             switch newPhase {
             case .background:
                 didBackground = true
@@ -395,21 +395,33 @@ public struct ContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if hint.suggestWiFiSettings {
                     Button("打开系统设置") { openSystemSettings() }
-                        .font(.caption.weight(.medium))
-                        .buttonStyle(.bordered)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.primary.opacity(0.08))
+                        .clipShape(Capsule())
                 }
                 if hint.suggestEditCredentials {
                     Button("核对相机凭证") { showSettingsSheet = true }
-                        .font(.caption.weight(.medium))
-                        .buttonStyle(.bordered)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.primary.opacity(0.08))
+                        .clipShape(Capsule())
                 }
                 #if canImport(UIKit) && canImport(AVFoundation)
                 Button("扫码直连") { showQRScanner = true }
-                    .font(.caption.weight(.medium))
-                    .buttonStyle(.bordered)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.08))
+                    .clipShape(Capsule())
                 #endif
             }
         }

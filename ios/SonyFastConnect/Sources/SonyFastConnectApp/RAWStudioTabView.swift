@@ -12,6 +12,7 @@ import CoreLocation
 struct RAWStudioTabView: View {
     @State private var selectedPickerItem: PhotosPickerItem?
     @State private var activeEditorSource: RAWEditorSource?
+    @State private var showCanvasStudio: Bool = false
     @State private var showLivePhotoStudio: Bool = false
     @State private var showLUTManager: Bool = false
     @State private var showFilesImporter: Bool = false
@@ -32,6 +33,7 @@ struct RAWStudioTabView: View {
             ScrollView {
                 VStack(spacing: 18) {
                     heroCard
+                    canvasStudioCard
                     livePhotoCard
                     lutLibraryCard
 
@@ -66,7 +68,7 @@ struct RAWStudioTabView: View {
             .onDisappear {
                 locationProvider.stopUpdating()
             }
-            .onChange(of: selectedPickerItem) { _, newItem in
+            .onChange(of: selectedPickerItem) { newItem in
                 guard let newItem else { return }
                 Task {
                     await openFromPhotosPicker(newItem)
@@ -81,14 +83,19 @@ struct RAWStudioTabView: View {
                     gpsLocation: writePhoneGPS ? locationProvider.latestLocation : nil,
                     onClose: { activeEditorSource = nil }
                 )
-                .presentationBackground(Color.black)
+                .darkPresentationBackground()
                 .preferredColorScheme(.dark)
+            }
+            .fullScreenCover(isPresented: $showCanvasStudio) {
+                CanvasStudioView(onClose: { showCanvasStudio = false })
+                    .darkPresentationBackground()
+                    .preferredColorScheme(.dark)
             }
             .fullScreenCover(isPresented: $showLivePhotoStudio, onDismiss: {
                 lutStore.reload()
             }) {
                 LivePhotoStudioView(onClose: { showLivePhotoStudio = false })
-                    .presentationBackground(Color.black)
+                    .darkPresentationBackground()
                     .preferredColorScheme(.dark)
             }
             .sheet(isPresented: $showLUTManager, onDismiss: {
@@ -182,6 +189,43 @@ struct RAWStudioTabView: View {
                 .buttonStyle(AppleSecondaryPillStyle())
                 .disabled(isExtractingPhoto)
             }
+        }
+        .padding(18)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(AppleTheme.hairline, lineWidth: 0.5)
+        )
+    }
+
+    private var canvasStudioCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "rectangle.on.rectangle.angled")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("PS 自由画布 / 长图排版")
+                        .font(.headline)
+                    Text("自定义像素尺寸（默认 1000×10000 px）· 多图自由缩放拖动 · 磁吸对齐")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            Button {
+                showCanvasStudio = true
+            } label: {
+                Label("打开自由画布", systemImage: "aspectratio")
+            }
+            .buttonStyle(AppleSecondaryPillStyle())
         }
         .padding(18)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
@@ -339,32 +383,17 @@ struct RAWStudioTabView: View {
         do {
             try FileManager.default.createDirectory(at: Self.rawCacheDirectory, withIntermediateDirectories: true)
 
-            // 1. Best path: fetch exact PHAsset & extract untouched 14-bit .ARW resource via PHAssetResourceManager
+            // 1. Best path: fetch exact PHAsset & extract untouched 14-bit .ARW resource off the main queue
+            // (running PHAssetResource.assetResources on the main queue triggers PhotoKit on-demand XPC stalls).
             if let assetID = item.itemIdentifier {
                 let authStatus = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
                 if authStatus == .authorized || authStatus == .limited {
-                    let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
-                    if let asset = fetched.firstObject {
-                        let resources = PHAssetResource.assetResources(for: asset)
-                        // Prefer .arw / RAW resource over rendered JPEG if both exist (RAW+JPEG pair or ARW original)
-                        let rawRes = resources.first { res in
-                            let ext = (res.originalFilename as NSString).pathExtension.lowercased()
-                            return ext == "arw" || ext == "dng" || ext == "raw" || res.type == .alternatePhoto
-                        } ?? resources.first { $0.type == .photo } ?? resources.first
-
-                        if let targetRes = rawRes {
-                            let fileName = targetRes.originalFilename.isEmpty ? "photo.arw" : targetRes.originalFilename
-                            let destURL = Self.rawCacheDirectory.appendingPathComponent(fileName)
-                            if FileManager.default.fileExists(atPath: destURL.path) {
-                                try FileManager.default.removeItem(at: destURL)
-                            }
-                            statusBanner = "正在导出原图 \(fileName)..."
-                            try await writeAssetResource(targetRes, to: destURL)
-                            statusBanner = nil
-                            refreshCachedFiles()
-                            activeEditorSource = .localFile(destURL)
-                            return
-                        }
+                    let cacheDir = Self.rawCacheDirectory
+                    if let destURL = try await Self.extractAssetResourceOffMain(assetID: assetID, cacheDir: cacheDir) {
+                        statusBanner = nil
+                        refreshCachedFiles()
+                        activeEditorSource = .localFile(destURL)
+                        return
                     }
                 }
             }
@@ -387,18 +416,37 @@ struct RAWStudioTabView: View {
         }
     }
 
-    private func writeAssetResource(_ resource: PHAssetResource, to url: URL) async throws {
-        let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
+    private nonisolated static func extractAssetResourceOffMain(assetID: String, cacheDir: URL) async throws -> URL? {
+        try await Task.detached(priority: .userInitiated) {
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil)
+            guard let asset = fetched.firstObject else { return nil }
+            let resources = PHAssetResource.assetResources(for: asset)
+            // Prefer .arw / RAW resource over rendered JPEG if both exist (RAW+JPEG pair or ARW original)
+            let targetRes = resources.first { res in
+                let ext = (res.originalFilename as NSString).pathExtension.lowercased()
+                return ext == "arw" || ext == "dng" || ext == "raw" || res.type == .alternatePhoto
+            } ?? resources.first { $0.type == .photo } ?? resources.first
+
+            guard let targetRes else { return nil }
+            let rawName = targetRes.originalFilename.isEmpty ? "photo.arw" : targetRes.originalFilename
+            let idPrefix = String(assetID.prefix(8)).replacingOccurrences(of: "/", with: "_")
+            let destURL = cacheDir.appendingPathComponent("\(idPrefix)_\(rawName)")
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try FileManager.default.removeItem(at: destURL)
+            }
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                PHAssetResourceManager.default().writeData(for: targetRes, toFile: destURL, options: options) { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
                 }
             }
-        }
+            return destURL
+        }.value
     }
 
     private func detectExtension(from data: Data, supportedTypes: [UTType]) -> String {
@@ -472,11 +520,19 @@ private struct LUTLibraryManagerSheet: View {
 
                 Section {
                     if lutStore.savedLUTs.isEmpty {
-                        ContentUnavailableView(
-                            "暂无保存的 LUT",
-                            systemImage: "cube.transparent",
-                            description: Text("点击右上角「导入」添加任意标准 3D .cube 文件，ARW 暗房与 Live 实况图均可直接选用。")
-                        )
+                        VStack(spacing: 10) {
+                            Image(systemName: "cube.transparent")
+                                .font(.system(size: 32))
+                                .foregroundStyle(.secondary)
+                            Text("暂无保存的 LUT")
+                                .font(.headline)
+                            Text("点击右上角「导入」添加任意标准 3D .cube 文件，ARW 暗房与 Live 实况图均可直接选用。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
                         .listRowBackground(Color.clear)
                     } else {
                         ForEach(lutStore.savedLUTs) { item in
@@ -556,7 +612,7 @@ private struct LUTLibraryManagerSheet: View {
             }
             .fileImporter(
                 isPresented: $showImporter,
-                allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data],
+                allowedContentTypes: [UTType(filenameExtension: "cube"), .plainText, .data].compactMap { $0 },
                 allowsMultipleSelection: false
             ) { result in
                 switch result {

@@ -43,6 +43,8 @@ public actor SonyLiveViewStream {
         format: SonyLiveViewFrameFormat = .sonyPTP16Byte
     ) async throws -> SonyLiveViewStream {
         let transport = try await dialer.dial(host: host, port: localPort)
+        // Detect silent camera LiveView stalls (e.g. after rapid shutter bursts) so the UI can auto-reconnect promptly.
+        transport.configure(idleTimeout: 3.5, cancelOnTaskCancel: true)
         do {
             let req = "GET \(requestPath) HTTP/1.1\r\nHost: \(hostHeader)\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n"
             print("[SonyFastConnect][LiveView] Sending HTTP GET \(requestPath)")

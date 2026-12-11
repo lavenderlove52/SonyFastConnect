@@ -91,6 +91,9 @@ extern "C" SFCRawDecodeResult sfc_libraw_decode_file(const char *path, int32_t h
         return out;
     }
 
+    // Free LibRaw's full internal sensor buffer (~260–480 MB) BEFORE allocating rgba16_data!
+    processor->recycle();
+
     const size_t pixel_count = static_cast<size_t>(img->width) * static_cast<size_t>(img->height);
     const size_t rgba_bytes = pixel_count * 4 * sizeof(uint16_t);
     uint16_t *rgba = static_cast<uint16_t *>(std::malloc(rgba_bytes));
@@ -98,7 +101,6 @@ extern "C" SFCRawDecodeResult sfc_libraw_decode_file(const char *path, int32_t h
         out.error_code = -4;
         copy_cstr(out.error_message, sizeof(out.error_message), "Out of memory allocating RGBA16 buffer");
         LibRaw::dcraw_clear_mem(img);
-        processor->recycle();
         return out;
     }
 
@@ -121,7 +123,6 @@ extern "C" SFCRawDecodeResult sfc_libraw_decode_file(const char *path, int32_t h
     out.error_code = 0;
 
     LibRaw::dcraw_clear_mem(img);
-    processor->recycle();
     return out;
 }
 

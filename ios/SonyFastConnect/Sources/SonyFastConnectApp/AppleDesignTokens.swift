@@ -90,4 +90,16 @@ struct AppleCircleIconStyle: ButtonStyle {
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
+
+extension View {
+    /// Applies `.presentationBackground(Color.black)` on iOS/iPadOS 16.4+ while remaining compatible with 16.2.
+    @ViewBuilder
+    func darkPresentationBackground() -> some View {
+        if #available(iOS 16.4, *) {
+            self.presentationBackground(Color.black)
+        } else {
+            self
+        }
+    }
+}
 #endif

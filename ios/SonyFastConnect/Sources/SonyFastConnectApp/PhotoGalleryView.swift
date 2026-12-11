@@ -67,6 +67,7 @@ struct PhotoGalleryView: View {
 
     // ARW / Photo Color Grading Studio
     @State private var rawEditorSource: RAWEditorSource?
+    @State private var pendingEditorSource: RAWEditorSource?
     // Parsed EXIF per media uniqueKey (extracted from screennail or downloaded original)
     @State private var exifByKey: [String: PhotoEXIFInfo] = [:]
 
@@ -251,10 +252,10 @@ struct PhotoGalleryView: View {
                                     visibleLimit += 60
                                 } label: {
                                     Text("加载更多（\(displayed.count)/\(filtered.count)）")
-                                        .frame(maxWidth: .infinity)
                                 }
-                                .buttonStyle(.bordered)
-                                .padding()
+                                .buttonStyle(AppleSecondaryPillStyle())
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 12)
                             }
 
                             // Bottom clearance for floating pill
@@ -263,9 +264,9 @@ struct PhotoGalleryView: View {
                         .refreshable {
                             await refreshMediaList()
                         }
-                        .coordinateSpace(.named(Self.gallerySpace))
+                        .coordinateSpace(name: Self.gallerySpace)
                         .onPreferenceChange(GalleryCellFrameKey.self) { frameBook.frames = $0 }
-                        .onChange(of: pendingJumpDay) { _, day in
+                        .onChange(of: pendingJumpDay) { day in
                             guard let day else { return }
                             // Best-effort early scroll; the header's onAppear is the reliable path.
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
@@ -301,12 +302,14 @@ struct PhotoGalleryView: View {
                     } label: {
                         Label("一键导入 \(unimportedItems.count) 张新照片", systemImage: "square.and.arrow.down.on.square.fill")
                             .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 11)
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 12)
+                            .background(Color.primary)
+                            .clipShape(Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .clipShape(Capsule())
-                    .shadow(color: .black.opacity(0.22), radius: 8, y: 4)
+                    .buttonStyle(.plain)
+                    .shadow(color: .black.opacity(0.20), radius: 10, y: 4)
                     .padding(.bottom, 14)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -423,7 +426,7 @@ struct PhotoGalleryView: View {
                     }
                 }
             }
-            .onChange(of: selectedSlotFilter) { _, _ in
+            .onChange(of: selectedSlotFilter) { _ in
                 selectedKeys.removeAll()
                 resetSelectDragState()
                 if client != nil {
@@ -447,7 +450,12 @@ struct PhotoGalleryView: View {
             .fullScreenCover(isPresented: Binding(
                 get: { pagerSelection != nil },
                 set: { if !$0 { pagerSelection = nil } }
-            )) {
+            ), onDismiss: {
+                if let next = pendingEditorSource {
+                    pendingEditorSource = nil
+                    rawEditorSource = next
+                }
+            }) {
                 if let startIndex = pagerSelection {
                     SwipePhotoViewer(
                         items: displayed,
@@ -466,10 +474,8 @@ struct PhotoGalleryView: View {
                         },
                         onOpenColorEditor: { item in
                             guard let activeClient = client else { return }
+                            pendingEditorSource = .cameraItem(item, activeClient)
                             pagerSelection = nil
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                rawEditorSource = .cameraItem(item, activeClient)
-                            }
                         },
                         onClose: {
                             pagerSelection = nil
@@ -483,10 +489,10 @@ struct PhotoGalleryView: View {
                     gpsLocation: writePhoneGPS ? locationProvider.latestLocation : nil,
                     onClose: { rawEditorSource = nil }
                 )
-                .presentationBackground(Color.black)
+                .darkPresentationBackground()
                 .preferredColorScheme(.dark)
             }
-            .onChange(of: client == nil) { _, isDisconnected in
+            .onChange(of: client == nil) { isDisconnected in
                 if isDisconnected {
                     batchManager.cancel()
                     cache.clearAll()
@@ -524,7 +530,8 @@ struct PhotoGalleryView: View {
                             Task { await refreshMediaList() }
                         }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(AppleSecondaryPillStyle())
+                    .fixedSize()
                 }
             }
             Spacer()
@@ -576,13 +583,46 @@ struct PhotoGalleryView: View {
 
     private func batchSelectionToolbar(filteredItems: [CameraMediaItem]) -> some View {
         let selectedItems = filteredItems.filter { selectedKeys.contains($0.uniqueKey) }
-        return HStack(spacing: 10) {
-            Button("全选未导入") {
-                let unimported = filteredItems.filter { !isAlreadyImported($0) }
-                selectedKeys = Set(unimported.map(\.uniqueKey))
+        let unimportedKeys = Set(filteredItems.filter { !isAlreadyImported($0) }.map(\.uniqueKey))
+        let allUnimportedSelected = !unimportedKeys.isEmpty && unimportedKeys.isSubset(of: selectedKeys)
+
+        return HStack(spacing: 8) {
+            if !selectedKeys.isEmpty {
+                Button("取消选择") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectedKeys.removeAll()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .background(Color.primary.opacity(0.08))
+                .clipShape(Capsule())
             }
-            .font(.caption)
-            .buttonStyle(.bordered)
+
+            if !allUnimportedSelected && !unimportedKeys.isEmpty {
+                Button("全选未导入") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectedKeys.formUnion(unimportedKeys)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .background(Color.primary.opacity(0.08))
+                .clipShape(Capsule())
+            } else if selectedKeys.isEmpty && !filteredItems.isEmpty {
+                Button("全选") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectedKeys = Set(filteredItems.map(\.uniqueKey))
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .background(Color.primary.opacity(0.08))
+                .clipShape(Capsule())
+            }
 
             Spacer()
 
@@ -601,8 +641,13 @@ struct PhotoGalleryView: View {
             } label: {
                 Label("批量导入 (\(selectedItems.count))", systemImage: "square.and.arrow.down.on.square")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(Color.primary.opacity(selectedItems.isEmpty || client == nil || batchManager.isRunning ? 0.35 : 1.0))
+                    .clipShape(Capsule())
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
             .disabled(selectedItems.isEmpty || client == nil || batchManager.isRunning)
         }
         .padding(.horizontal)
@@ -965,7 +1010,7 @@ private struct SwipePhotoViewer: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
-            .onChange(of: currentIndex) { _, newIndex in
+            .onChange(of: currentIndex) { newIndex in
                 let targets = [newIndex, newIndex + 1, newIndex - 1].filter { items.indices.contains($0) }
                 Task {
                     for idx in targets {
@@ -1003,7 +1048,7 @@ private struct SwipePhotoViewer: View {
                     Color.clear.frame(width: 28, height: 28)
                 }
                 .padding()
-                .background(.black.opacity(0.45))
+                .background(Color.black.opacity(0.45).ignoresSafeArea(edges: .top))
 
                 Spacer()
 

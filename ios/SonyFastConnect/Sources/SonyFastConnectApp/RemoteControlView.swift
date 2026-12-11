@@ -2,7 +2,6 @@
 import SwiftUI
 import UIKit
 import os
-import Observation
 import SonyProtocolCore
 
 private struct LiveViewOverlayFlags: Sendable {
@@ -13,11 +12,10 @@ private struct LiveViewOverlayFlags: Sendable {
 /// Isolated 30fps display state so updating viewfinder frames never re-evaluates
 /// `RemoteControlView`'s exposure strip, MF bar, or shutter deck.
 @MainActor
-@Observable
-final class LiveViewModel {
-    var image: UIImage?
-    var histogramBins: [Float]?
-    var fps: Double = 0
+final class LiveViewModel: ObservableObject {
+    @Published var image: UIImage?
+    @Published var histogramBins: [Float]?
+    @Published var fps: Double = 0
 
     func clear() {
         image = nil
@@ -44,7 +42,7 @@ struct RemoteControlView: View {
     @Binding var statusText: String
 
     // LiveView & overlays (30fps image/histogram/fps isolated in LiveViewModel)
-    @State private var liveViewModel = LiveViewModel()
+    @StateObject private var liveViewModel = LiveViewModel()
     @State private var isLiveViewRunning: Bool = false
     @State private var isStartingLiveView: Bool = false
     @State private var liveViewReceiverTask: Task<Void, Never>?
@@ -57,14 +55,33 @@ struct RemoteControlView: View {
     @State private var showHistogram: Bool = true
     @State private var showFocusPeaking: Bool = false
     @State private var showMFBar: Bool = false
-    @State private var focusPoint: CGPoint?
-    @State private var focusBoxColor: Color = .yellow
+    @State private var focusNormalizedPoint: CGPoint?
+    @State private var focusBoxColor: Color = AppleTheme.cameraGold
     @State private var focusToken: UUID = UUID()
+    @State private var isAFHeld: Bool = false
+    @State private var hasTouchTracking: Bool = false
+    @State private var showShutterFlash: Bool = false
+    @State private var userStoppedLiveView: Bool = false
+    @State private var isViewVisible: Bool = false
+    @State private var liveViewReconnectTask: Task<Void, Never>?
+    @State private var liveViewReconnectAttempts: Int = 0
+
+    // Viewfinder magnification (1x ... 5x) for precise focus checking & Touch AF
+    @State private var vfZoomScale: CGFloat = 1.0
+    @State private var vfLastZoomScale: CGFloat = 1.0
+    @State private var vfPanOffset: CGSize = .zero
+    @State private var vfLastPanOffset: CGSize = .zero
+
+    // Pure App-side self-timer (0 = off, 2/5/10s — never modifies camera drive mode)
+    @State private var selfTimerSeconds: Int = 0
+    @State private var selfTimerRemaining: Int = 0
+    @State private var selfTimerTask: Task<Void, Never>?
 
     // Camera properties & inline non-blocking picker
     @State private var properties: [UInt16: SonyDeviceProperty] = [:]
     @State private var isRefreshingProps: Bool = false
     @State private var activeInlinePropCode: UInt16?
+    @State private var propertyWriteTokens: [UInt16: UUID] = [:]
 
     // Shutter / Video / Intervalometer
     @State private var captureMode: CaptureMode = .photo
@@ -73,6 +90,7 @@ struct RemoteControlView: View {
     @State private var isRecordingVideo: Bool = false
     @State private var recordingSeconds: Int = 0
     @State private var recordingTimerTask: Task<Void, Never>?
+    @State private var recordingErrorAlert: String?
 
     @State private var showIntervalSheet: Bool = false
     @State private var intervalStartDelay: Int = 3    // 拍摄开始时间（秒，0 = 立即）
@@ -109,7 +127,7 @@ struct RemoteControlView: View {
                 viewfinderCanvas
 
                 // 3. Inline non-blocking parameter picker OR MF step bar
-                if let code = activeInlinePropCode, let prop = properties[code], prop.isInteractive {
+                if let code = activeInlinePropCode, let prop = resolvedProperty(forRawCode: code), prop.isInteractive {
                     inlinePropertyWheel(for: prop)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 } else if showMFBar || isCameraInMF {
@@ -155,35 +173,61 @@ struct RemoteControlView: View {
         .sheet(isPresented: $showIntervalSheet) {
             intervalConfigSheet
         }
+        .alert("无法开始/停止录像", isPresented: Binding(
+            get: { recordingErrorAlert != nil },
+            set: { if !$0 { recordingErrorAlert = nil } }
+        )) {
+            Button("知道了", role: .cancel) { recordingErrorAlert = nil }
+        } message: {
+            Text(recordingErrorAlert ?? "")
+        }
         .onAppear {
+            isViewVisible = true
             guard client != nil, !isTransferOnly else { return }
             Task {
                 await refreshProperties()
-                if autoStartLiveView && !isLiveViewRunning {
+                if autoStartLiveView && !isLiveViewRunning && !userStoppedLiveView && isViewVisible {
                     await startLiveView()
                 }
             }
         }
         .onDisappear {
-            if isLiveViewRunning {
-                Task { await stopLiveView() }
+            isViewVisible = false
+            liveViewReconnectTask?.cancel()
+            liveViewReconnectTask = nil
+            selfTimerTask?.cancel()
+            selfTimerTask = nil
+            selfTimerRemaining = 0
+            if isAFHeld {
+                isAFHeld = false
+                Task { try? await client?.setAutofocusHold(false) }
             }
+            Task { await stopLiveView(userInitiated: false) }
         }
-        .onChange(of: client == nil) { _, isDisconnected in
+        .onChange(of: client == nil) { isDisconnected in
             if isDisconnected {
+                liveViewReconnectTask?.cancel()
+                liveViewReconnectTask = nil
                 Task {
-                    await stopLiveView()
+                    await stopLiveView(userInitiated: false)
                     stopIntervalometer()
                     stopRecordingTimer()
+                    selfTimerTask?.cancel()
+                    selfTimerTask = nil
+                    selfTimerRemaining = 0
+                    isAFHeld = false
+                    hasTouchTracking = false
                     properties = [:]
                     activeInlinePropCode = nil
-                    focusPoint = nil
+                    focusNormalizedPoint = nil
+                    resetViewfinderZoom()
                 }
             } else {
                 Task {
-                    guard !isTransferOnly else { return }
+                    guard !isTransferOnly, isViewVisible else { return }
+                    userStoppedLiveView = false
                     await refreshProperties()
-                    if autoStartLiveView && !isLiveViewRunning {
+                    if autoStartLiveView && !isLiveViewRunning && isViewVisible {
                         await startLiveView()
                     }
                 }
@@ -253,26 +297,178 @@ struct RemoteControlView: View {
         .padding(.top, 6)
     }
 
-    // MARK: - 2. Viewfinder Canvas + Floating HUD
+    // MARK: - 2. Viewfinder Canvas + Floating HUD + Zoom & Dynamic Focus Box
+
+    private struct FocusBoxSpec {
+        let width: CGFloat
+        let height: CGFloat
+        let isTracking: Bool
+        let isExpandedSpot: Bool
+    }
+
+    private func focusBoxSpec(in size: CGSize) -> FocusBoxSpec {
+        let areaRaw = UInt16(truncatingIfNeeded: properties[SonyPropertyCode.focusArea.rawValue]?.currentInt ?? 0x0102)
+        let h = max(size.height, 180)
+        switch areaRaw {
+        case 0x0101: // 点: 小(S)
+            return FocusBoxSpec(width: h * 0.11, height: h * 0.11, isTracking: false, isExpandedSpot: false)
+        case 0x0102: // 点: 中(M)
+            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: false, isExpandedSpot: false)
+        case 0x0103: // 点: 大(L)
+            return FocusBoxSpec(width: h * 0.30, height: h * 0.30, isTracking: false, isExpandedSpot: false)
+        case 0x0104: // 扩展点
+            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: false, isExpandedSpot: true)
+        case 0x0002: // 区
+            return FocusBoxSpec(width: h * 0.46, height: h * 0.34, isTracking: false, isExpandedSpot: false)
+        case 0x0001: // 广域
+            return FocusBoxSpec(width: h * 0.64, height: h * 0.44, isTracking: false, isExpandedSpot: false)
+        case 0x0003: // 中间固定
+            return FocusBoxSpec(width: h * 0.21, height: h * 0.21, isTracking: false, isExpandedSpot: false)
+        case 0x0204: // 跟踪: 点S
+            return FocusBoxSpec(width: h * 0.11, height: h * 0.11, isTracking: true, isExpandedSpot: false)
+        case 0x0205: // 跟踪: 点M
+            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: true, isExpandedSpot: false)
+        case 0x0206: // 跟踪: 点L
+            return FocusBoxSpec(width: h * 0.30, height: h * 0.30, isTracking: true, isExpandedSpot: false)
+        case 0x0207: // 跟踪: 扩展点
+            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: true, isExpandedSpot: true)
+        case 0x0202: // 跟踪: 区
+            return FocusBoxSpec(width: h * 0.46, height: h * 0.34, isTracking: true, isExpandedSpot: false)
+        case 0x0201: // 跟踪: 广域
+            return FocusBoxSpec(width: h * 0.64, height: h * 0.44, isTracking: true, isExpandedSpot: false)
+        case 0x0203: // 跟踪: 中间
+            return FocusBoxSpec(width: h * 0.21, height: h * 0.21, isTracking: true, isExpandedSpot: false)
+        default:
+            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: false, isExpandedSpot: false)
+        }
+    }
+
+    private func clampedViewfinderPan(_ proposed: CGSize, in size: CGSize, scale: CGFloat) -> CGSize {
+        let maxX = max(0, (size.width * scale - size.width) / 2)
+        let maxY = max(0, (size.height * scale - size.height) / 2)
+        return CGSize(
+            width: min(max(proposed.width, -maxX), maxX),
+            height: min(max(proposed.height, -maxY), maxY)
+        )
+    }
+
+    private func resetViewfinderZoom() {
+        vfZoomScale = 1.0
+        vfLastZoomScale = 1.0
+        vfPanOffset = .zero
+        vfLastPanOffset = .zero
+    }
+
+    private func cycleViewfinderZoom() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if vfZoomScale < 1.5 {
+                vfZoomScale = 2.0
+            } else if vfZoomScale < 3.0 {
+                vfZoomScale = 4.0
+            } else {
+                vfZoomScale = 1.0
+                vfPanOffset = .zero
+                vfLastPanOffset = .zero
+            }
+            vfLastZoomScale = vfZoomScale
+        }
+    }
+
+    /// Computes the exact fitted image sub-rect inside the viewfinder container (handles 16:9 video, 4:3, 1:1, 3:2).
+    private func fittedLiveViewRect(in container: CGSize) -> CGRect {
+        guard let imgSize = liveViewModel.image?.size,
+              imgSize.width > 0, imgSize.height > 0,
+              container.width > 0, container.height > 0 else {
+            return CGRect(origin: .zero, size: container)
+        }
+        let scale = min(container.width / imgSize.width, container.height / imgSize.height)
+        let w = imgSize.width * scale
+        let h = imgSize.height * scale
+        return CGRect(
+            x: (container.width - w) / 2,
+            y: (container.height - h) / 2,
+            width: w,
+            height: h
+        )
+    }
+
+    /// Maps a tap point on the (possibly zoomed & panned) viewfinder back to true sensor `[0, 1] x [0, 1]` coordinates,
+    /// returning `nil` if tapped in the letterbox margin outside the live-view image.
+    private func normalizedSensorPoint(from viewPoint: CGPoint, in container: CGSize) -> CGPoint? {
+        let cx = container.width / 2
+        let cy = container.height / 2
+        let unpannedX = (viewPoint.x - cx - vfPanOffset.width) / max(vfZoomScale, 1.0) + cx
+        let unpannedY = (viewPoint.y - cy - vfPanOffset.height) / max(vfZoomScale, 1.0) + cy
+        let imgRect = fittedLiveViewRect(in: container)
+        guard imgRect.width > 1, imgRect.height > 1,
+              imgRect.contains(CGPoint(x: unpannedX, y: unpannedY)) else {
+            return nil
+        }
+        return CGPoint(
+            x: max(0, min(1, (unpannedX - imgRect.minX) / imgRect.width)),
+            y: max(0, min(1, (unpannedY - imgRect.minY) / imgRect.height))
+        )
+    }
 
     private var viewfinderCanvas: some View {
         GeometryReader { geo in
+            let imgRect = fittedLiveViewRect(in: geo.size)
+            let spec = focusBoxSpec(in: imgRect.size)
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color(white: 0.08))
 
-                LiveViewImageSurface(
-                    model: liveViewModel,
-                    isConnected: client != nil
-                )
+                // Zoomable & pannable viewfinder layer (image + dynamic focus box move together)
+                ZStack {
+                    LiveViewImageSurface(
+                        model: liveViewModel,
+                        isConnected: client != nil
+                    )
 
-                // Touch AF indicator (yellow = focusing, green = AF locked, red = AF failed)
-                if let pt = focusPoint {
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(focusBoxColor, lineWidth: 2.5)
-                        .frame(width: 56, height: 56)
+                    if let norm = focusNormalizedPoint {
+                        let pt = CGPoint(
+                            x: imgRect.minX + norm.x * imgRect.width,
+                            y: imgRect.minY + norm.y * imgRect.height
+                        )
+                        ZStack {
+                            if spec.isExpandedSpot {
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(focusBoxColor.opacity(0.75), style: StrokeStyle(lineWidth: 1.5 / vfZoomScale, dash: [5, 4]))
+                                    .frame(width: spec.width * 1.55, height: spec.height * 1.55)
+                            }
+                            if spec.isTracking {
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(focusBoxColor.opacity(0.85), lineWidth: 1.5 / vfZoomScale)
+                                    .frame(width: spec.width + 8, height: spec.height + 8)
+                            }
+                            RoundedRectangle(cornerRadius: 3)
+                                .stroke(focusBoxColor, lineWidth: 2.2 / vfZoomScale)
+                                .frame(width: spec.width, height: spec.height)
+                        }
                         .position(pt)
                         .transition(.opacity)
+                    }
+                }
+                .scaleEffect(vfZoomScale)
+                .offset(vfPanOffset)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                // Crisp 120ms shutter flash confirmation
+                if showShutterFlash {
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color.white.opacity(0.65))
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+
+                // Pure App-side countdown overlay (self-timer / interval start delay)
+                if selfTimerRemaining > 0 || intervalCountdown > 0 {
+                    let count = selfTimerRemaining > 0 ? selfTimerRemaining : intervalCountdown
+                    Text("\(count)")
+                        .font(.system(size: 56, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.75), radius: 10)
+                        .allowsHitTesting(false)
                 }
 
                 // Floating HUD overlays
@@ -290,7 +486,22 @@ struct RemoteControlView: View {
                             .background(.black.opacity(0.75))
                             .clipShape(Capsule())
                         }
+                        if hasTouchTracking {
+                            hudPill("取消追踪", active: true, activeColor: AppleTheme.cameraGold) {
+                                Task { await performCancelTouchTracking() }
+                            }
+                        }
                         Spacer()
+                        hudPill(
+                            vfZoomScale > 1.05 ? String(format: "%.1f×", vfZoomScale) : "放大",
+                            active: vfZoomScale > 1.05,
+                            activeColor: AppleTheme.cameraGold
+                        ) {
+                            cycleViewfinderZoom()
+                        }
+                        hudPill("人眼锁", active: isAFHeld, activeColor: .green) {
+                            Task { await toggleAFHold() }
+                        }
                         hudPill("直方图", active: showHistogram, activeColor: .blue) {
                             showHistogram.toggle()
                             overlayFlagsLock.withLock { $0.showHistogram = showHistogram }
@@ -299,7 +510,7 @@ struct RemoteControlView: View {
                             showFocusPeaking.toggle()
                             overlayFlagsLock.withLock { $0.showFocusPeaking = showFocusPeaking }
                         }
-                        hudPill("MF", active: showMFBar || isCameraInMF, activeColor: .orange) {
+                        hudPill("MF", active: showMFBar || isCameraInMF, activeColor: AppleTheme.cameraGold) {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 activeInlinePropCode = nil
                                 showMFBar.toggle()
@@ -324,14 +535,44 @@ struct RemoteControlView: View {
             .gesture(
                 SpatialTapGesture()
                     .onEnded { value in
-                        guard client != nil, isLiveViewRunning, geo.size.width > 0, geo.size.height > 0 else { return }
-                        let nx = max(0, min(1, value.location.x / geo.size.width))
-                        let ny = max(0, min(1, value.location.y / geo.size.height))
+                        guard client != nil, isLiveViewRunning, geo.size.width > 0, geo.size.height > 0,
+                              let norm = normalizedSensorPoint(from: value.location, in: geo.size) else { return }
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         withAnimation(.easeOut(duration: 0.15)) {
-                            focusPoint = value.location
+                            focusNormalizedPoint = norm
                         }
-                        Task { await performTouchFocus(nx: nx, ny: ny) }
+                        Task { await performTouchFocus(nx: norm.x, ny: norm.y) }
+                    }
+            )
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { scale in
+                        let next = min(max(vfLastZoomScale * scale, 1.0), 5.0)
+                        vfZoomScale = next
+                        vfPanOffset = clampedViewfinderPan(vfPanOffset, in: geo.size, scale: next)
+                    }
+                    .onEnded { _ in
+                        if vfZoomScale <= 1.05 {
+                            withAnimation(.easeOut(duration: 0.18)) { resetViewfinderZoom() }
+                        } else {
+                            vfLastZoomScale = vfZoomScale
+                            vfPanOffset = clampedViewfinderPan(vfPanOffset, in: geo.size, scale: vfZoomScale)
+                            vfLastPanOffset = vfPanOffset
+                        }
+                    }
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { value in
+                        guard vfZoomScale > 1.05 else { return }
+                        let proposed = CGSize(
+                            width: vfLastPanOffset.width + value.translation.width,
+                            height: vfLastPanOffset.height + value.translation.height
+                        )
+                        vfPanOffset = clampedViewfinderPan(proposed, in: geo.size, scale: vfZoomScale)
+                    }
+                    .onEnded { _ in
+                        vfLastPanOffset = vfPanOffset
                     }
             )
         }
@@ -340,13 +581,14 @@ struct RemoteControlView: View {
     }
 
     private func hudPill(_ title: String, active: Bool, activeColor: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let isLightActive = active && activeColor == AppleTheme.cameraGold
+        return Button(action: action) {
             Text(title)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(isLightActive ? .black : .white)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(active ? activeColor.opacity(0.85) : Color.black.opacity(0.55))
+                .background(active ? activeColor.opacity(0.92) : Color.black.opacity(0.55))
                 .clipShape(Capsule())
         }
     }
@@ -367,7 +609,7 @@ struct RemoteControlView: View {
                     }
                 }
                 .font(.caption2)
-                .foregroundStyle(.yellow)
+                .foregroundStyle(AppleTheme.cameraGold)
             }
             .padding(.horizontal, 14)
 
@@ -385,9 +627,10 @@ struct RemoteControlView: View {
                                     .foregroundStyle(selected ? .black : .white)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
-                                    .background(selected ? Color.yellow : Color(white: 0.2))
+                                    .background(selected ? AppleTheme.cameraGold : Color(white: 0.2))
                                     .clipShape(Capsule())
                             }
+                            .buttonStyle(.plain)
                             .id(val)
                         }
                     }
@@ -397,6 +640,7 @@ struct RemoteControlView: View {
                     proxy.scrollTo(prop.currentInt, anchor: .center)
                 }
             }
+            .id(prop.code)
         }
         .padding(.vertical, 6)
         .background(Color(white: 0.12))
@@ -408,7 +652,7 @@ struct RemoteControlView: View {
         HStack(spacing: 6) {
             Text("MF")
                 .font(.caption2.bold())
-                .foregroundStyle(.orange)
+                .foregroundStyle(AppleTheme.cameraGold)
                 .padding(.trailing, 2)
             mfStepButton("近<<<", steps: -7)
             mfStepButton("近<<", steps: -3)
@@ -442,11 +686,28 @@ struct RemoteControlView: View {
 
     // MARK: - 4. Exposure Strip
 
+    private func resolvedProperty(for code: SonyPropertyCode) -> SonyDeviceProperty? {
+        if code == .creativeLook {
+            if let modern = properties[SonyPropertyCode.creativeLook.rawValue] {
+                return modern
+            }
+            return properties[SonyPropertyCode.legacyCreativeStyle.rawValue]
+        }
+        return properties[code.rawValue]
+    }
+
+    private func resolvedProperty(forRawCode raw: UInt16) -> SonyDeviceProperty? {
+        if raw == SonyPropertyCode.creativeLook.rawValue {
+            return resolvedProperty(for: .creativeLook)
+        }
+        return properties[raw]
+    }
+
     private var exposureStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(exposedPropCodes, id: \.rawValue) { propCode in
-                    let prop = properties[propCode.rawValue]
+                    let prop = resolvedProperty(for: propCode)
                     let isActive = (activeInlinePropCode == propCode.rawValue)
                     Button {
                         if let prop, prop.isInteractive {
@@ -467,7 +728,7 @@ struct RemoteControlView: View {
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 7)
-                        .background(isActive ? Color.yellow : Color(white: 0.15))
+                        .background(isActive ? AppleTheme.cameraGold : Color(white: 0.15))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                     .disabled(client == nil)
@@ -491,13 +752,13 @@ struct RemoteControlView: View {
                     } label: {
                         Text(mode.rawValue)
                             .font(.caption.weight(captureMode == mode ? .bold : .medium))
-                            .foregroundStyle(captureMode == mode ? .yellow : .white.opacity(0.55))
+                            .foregroundStyle(captureMode == mode ? AppleTheme.cameraGold : .white.opacity(0.55))
                     }
                 }
             }
 
             HStack {
-                // Left: Intervalometer button
+                // Left: Pure App-side Timer / Intervalometer button
                 Button {
                     if intervalTask != nil {
                         stopIntervalometer()
@@ -508,12 +769,20 @@ struct RemoteControlView: View {
                     VStack(spacing: 4) {
                         Image(systemName: intervalTask != nil ? "stop.circle.fill" : "timer")
                             .font(.title2)
-                            .foregroundStyle(intervalTask != nil ? .orange : .white.opacity(0.85))
+                            .foregroundStyle(
+                                (intervalTask != nil || selfTimerSeconds > 0)
+                                    ? AppleTheme.cameraGold
+                                    : .white.opacity(0.85)
+                            )
                         Text(intervalTask != nil
                              ? "\(intervalShotsDone)/\(intervalTotalShots == 0 ? "∞" : "\(intervalTotalShots)")"
-                             : "间隔拍")
+                             : (selfTimerSeconds > 0 ? "定时 \(selfTimerSeconds)s" : "定时/间隔"))
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(intervalTask != nil ? .orange : .white.opacity(0.65))
+                            .foregroundStyle(
+                                (intervalTask != nil || selfTimerSeconds > 0)
+                                    ? AppleTheme.cameraGold
+                                    : .white.opacity(0.65)
+                            )
                     }
                     .frame(width: 68)
                 }
@@ -576,8 +845,9 @@ struct RemoteControlView: View {
 
                     Button {
                         if isLiveViewRunning {
-                            Task { await stopLiveView() }
+                            Task { await stopLiveView(userInitiated: true) }
                         } else {
+                            userStoppedLiveView = false
                             Task { await startLiveView() }
                         }
                     } label: {
@@ -611,7 +881,20 @@ struct RemoteControlView: View {
     private var intervalConfigSheet: some View {
         NavigationStack {
             Form {
-                Section("按 Sony 相机间隔拍摄参数设置") {
+                Section {
+                    Picker("单张倒计时自拍", selection: $selfTimerSeconds) {
+                        Text("关闭（立即拍摄）").tag(0)
+                        Text("2 秒倒计时").tag(2)
+                        Text("5 秒倒计时").tag(5)
+                        Text("10 秒倒计时").tag(10)
+                    }
+                } header: {
+                    Text("手机端单张定时拍摄")
+                } footer: {
+                    Text("纯手机端计时触发快门，绝不修改相机本身的驱动模式、自拍或间隔拍摄设置。")
+                }
+
+                Section("手机端间隔拍摄") {
                     Picker("拍摄开始时间", selection: $intervalStartDelay) {
                         Text("立即开始 (0 秒)").tag(0)
                         Text("1 秒后").tag(1)
@@ -645,7 +928,7 @@ struct RemoteControlView: View {
                     }
                 }
 
-                Section("拍摄预览") {
+                Section("间隔拍摄预览") {
                     LabeledContent("预计总时长", value: estimatedTotalDurationText)
                 }
 
@@ -660,11 +943,11 @@ struct RemoteControlView: View {
                     }
                 }
             }
-            .navigationTitle("间隔拍摄功能")
+            .navigationTitle("定时与间隔拍摄")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showIntervalSheet = false }
+                    Button("完成") { showIntervalSheet = false }
                 }
             }
         }
@@ -693,12 +976,59 @@ struct RemoteControlView: View {
     private func writeProperty(_ prop: SonyDeviceProperty, value: Int64) async {
         guard let client else { return }
         let label = SonyDeviceProperty.format(code: prop.code, value: value)
+        let token = UUID()
+        propertyWriteTokens[prop.code] = token
+
+        // Optimistically reflect the chosen value immediately so the UI responds on the 1st tap
+        let previous = properties[prop.code]
+        properties[prop.code] = prop.withCurrentInt(value)
         statusText = "正在应用 \(label)..."
+
         do {
             try await client.setProperty(code: prop.code, dataType: prop.dataType, value: value)
+            guard propertyWriteTokens[prop.code] == token else { return }
             statusText = "已设为 \(label)"
-            await refreshProperties()
+
+            if prop.code == SonyPropertyCode.focusArea.rawValue {
+                // Immediately preview the new S/M/L/Zone/Wide focus box size on the viewfinder
+                let fToken = UUID()
+                focusToken = fToken
+                focusBoxColor = AppleTheme.cameraGold
+                withAnimation(.easeOut(duration: 0.15)) {
+                    focusNormalizedPoint = focusNormalizedPoint ?? CGPoint(x: 0.5, y: 0.5)
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    if focusToken == fToken {
+                        withAnimation { focusNormalizedPoint = nil }
+                    }
+                }
+            }
+
+            // A7M5 returns 0x2001 OK before its internal state machine updates the 0x9209 table (~150ms).
+            // Wait briefly before reading back so we never overwrite the UI with the stale pre-change value.
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard propertyWriteTokens[prop.code] == token else { return }
+            if let synced = try? await client.fetchProperties() {
+                guard propertyWriteTokens[prop.code] == token else { return }
+                if synced[prop.code]?.currentInt == value {
+                    properties = synced
+                } else {
+                    // Camera still committing — wait a moment and confirm once more
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard propertyWriteTokens[prop.code] == token else { return }
+                    if let confirmed = try? await client.fetchProperties() {
+                        properties = confirmed
+                    }
+                }
+                if let rec = properties[SonyPropertyCode.recordingState.rawValue] {
+                    isRecordingVideo = (rec.currentInt != 0)
+                }
+            }
         } catch {
+            if propertyWriteTokens[prop.code] == token, let previous {
+                properties[prop.code] = previous
+            }
             statusText = "设置失败：\(error.localizedDescription)"
         }
     }
@@ -721,6 +1051,8 @@ struct RemoteControlView: View {
         guard let client else { return }
         isBusy = true
         defer { isBusy = false }
+        // Single-shot AF releases S1 at completion, so clear the hold badge to stay in sync.
+        isAFHeld = false
         statusText = "正在启动机身自动对焦..."
         do {
             let result = try await client.triggerAutofocus()
@@ -732,15 +1064,47 @@ struct RemoteControlView: View {
     }
 
     @MainActor
+    private func toggleAFHold() async {
+        guard let client else { return }
+        let next = !isAFHeld
+        do {
+            try await client.setAutofocusHold(next)
+            isAFHeld = next
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            statusText = next ? "已开启持续半按追焦（机身人眼识别实时生效）" : "已释放持续追焦"
+        } catch {
+            isAFHeld = false
+            statusText = "持续追焦切换失败：\(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func performCancelTouchTracking() async {
+        guard let client else { return }
+        do {
+            try await client.cancelTouchTracking()
+            hasTouchTracking = false
+            focusNormalizedPoint = nil
+            statusText = "已取消触控追踪"
+        } catch {
+            statusText = "取消追踪失败：\(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
     private func performTouchFocus(nx: Double, ny: Double) async {
         guard let client else { return }
+        isAFHeld = false
         let token = UUID()
         focusToken = token
-        focusBoxColor = .yellow
-        statusText = "触控对焦中（等待机身 AF 确认）..."
+        focusBoxColor = AppleTheme.cameraGold
+        statusText = "触控对焦 / 人眼识别中..."
         do {
             let result = try await client.touchFocus(normalizedX: nx, normalizedY: ny)
             focusBoxColor = result.isFocused ? .green : .red
+            if result == .tracking {
+                hasTouchTracking = true
+            }
             UINotificationFeedbackGenerator().notificationOccurred(result.isFocused ? .success : .warning)
             statusText = "触控对焦：\(result.localizedLabel)"
         } catch {
@@ -749,7 +1113,20 @@ struct RemoteControlView: View {
         }
         try? await Task.sleep(nanoseconds: 1_400_000_000)
         if focusToken == token {
-            withAnimation { focusPoint = nil }
+            withAnimation { focusNormalizedPoint = nil }
+        }
+    }
+
+    @MainActor
+    private func triggerShutterFlash() {
+        withAnimation(.easeIn(duration: 0.05)) {
+            showShutterFlash = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 110_000_000)
+            withAnimation(.easeOut(duration: 0.14)) {
+                showShutterFlash = false
+            }
         }
     }
 
@@ -758,11 +1135,30 @@ struct RemoteControlView: View {
         guard let client else { return }
         isBusy = true
         defer { isBusy = false }
+
+        // Pure App-side self-timer countdown (never touches camera drive mode)
+        if selfTimerSeconds > 0 {
+            for rem in stride(from: selfTimerSeconds, through: 1, by: -1) {
+                if Task.isCancelled { selfTimerRemaining = 0; return }
+                selfTimerRemaining = rem
+                statusText = "倒计时拍摄：\(rem) 秒..."
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            selfTimerRemaining = 0
+        }
+
+        if isAFHeld {
+            isAFHeld = false
+            try? await client.setAutofocusHold(false)
+        }
+
         statusText = "正在拍摄..."
         do {
             try await client.triggerSingleShutter()
+            triggerShutterFlash()
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            statusText = "拍摄完成"
+            statusText = "已拍摄完成"
         } catch {
             UINotificationFeedbackGenerator().notificationOccurred(.error)
             statusText = "拍照失败：\(error.localizedDescription)"
@@ -774,18 +1170,75 @@ struct RemoteControlView: View {
         guard let client else { return }
         isBusy = true
         defer { isBusy = false }
+
+        if isAFHeld {
+            isAFHeld = false
+            try? await client.setAutofocusHold(false)
+        }
+
+        let wasRecording = isRecordingVideo
+        statusText = wasRecording ? "正在停止录像..." : "正在启动相机录像..."
+
         do {
             try await client.toggleMovieRecording()
-            isRecordingVideo.toggle()
-            if isRecordingVideo {
+
+            // Verify real camera recording state (0xD21D) instead of blindly toggling UI.
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            var actualRecording = !wasRecording
+            if let props = try? await client.fetchProperties(),
+               let recProp = props[SonyPropertyCode.recordingState.rawValue] {
+                properties = props
+                actualRecording = (recProp.currentInt != 0)
+                if actualRecording == wasRecording {
+                    // Give the camera one more brief moment to finish state transition
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    if let retryProps = try? await client.fetchProperties(),
+                       let retryRec = retryProps[SonyPropertyCode.recordingState.rawValue] {
+                        properties = retryProps
+                        actualRecording = (retryRec.currentInt != 0)
+                    }
+                }
+            }
+
+            if !wasRecording && !actualRecording {
+                // Camera rejected movie start (e.g. "正在写入存储卡，无法操作")
+                isRecordingVideo = false
+                stopRecordingTimer()
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                statusText = "相机拒绝开始录像"
+                recordingErrorAlert = """
+                相机未能开始录像（机身可能提示“正在写入存储卡，无法操作”）。
+
+                常见原因（并非 CFexpress 卡慢）：
+                1. 相机「遥控拍摄设置 → 静态影像保存目的地」设为“目的地+拍摄装置”时，此前遥控拍的照片会留在机身待传缓存中，导致机身锁定录像功能。
+                2. 当前拍摄模式或机内写入尚未完全结束。
+
+                建议：将「静态影像保存目的地」改为「仅拍摄装置」，或在相机端退出并重进遥控拍摄后重试。
+                """
+                return
+            }
+
+            if wasRecording && actualRecording {
+                // Camera failed to stop recording — keep existing timer running without resetting to 00:00!
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                statusText = "相机仍在录制中，请再试一次停止"
+                return
+            }
+
+            isRecordingVideo = actualRecording
+            if actualRecording {
                 startRecordingTimer()
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 statusText = "视频录制中..."
             } else {
                 stopRecordingTimer()
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 statusText = "已停止录像"
             }
         } catch {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
             statusText = "录像控制失败：\(error.localizedDescription)"
+            recordingErrorAlert = "录像指令发送失败：\(error.localizedDescription)"
         }
     }
 
@@ -841,6 +1294,7 @@ struct RemoteControlView: View {
                 statusText = "间隔拍摄第 \(shotNum)/\(total == 0 ? "∞" : "\(total)") 张..."
                 do {
                     try await client.triggerSingleShutter()
+                    triggerShutterFlash()
                     intervalShotsDone += 1
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     statusText = "已完成 \(intervalShotsDone)/\(total == 0 ? "∞" : "\(total)") 张"
@@ -924,8 +1378,7 @@ struct RemoteControlView: View {
                     } catch {
                         await MainActor.run {
                             if self.liveViewSessionToken == token {
-                                self.statusText = "实时取景已停止"
-                                Task { await self.stopLiveView(ifMatching: token) }
+                                Task { await self.handleLiveViewStreamInterruption(matching: token) }
                             }
                         }
                         break
@@ -957,6 +1410,7 @@ struct RemoteControlView: View {
                     }
                     await MainActor.run {
                         guard self.liveViewSessionToken == token, self.isLiveViewRunning else { return }
+                        self.liveViewReconnectAttempts = 0
                         model.image = analysis.image
                         model.histogramBins = analysis.histogramBins
                         if let fps = computedFPS {
@@ -970,9 +1424,55 @@ struct RemoteControlView: View {
         }
     }
 
+    /// Automatically recovers stalled HTTP LiveView streams (e.g., after a 10-shot burst on A7M5)
+    /// with a cancellable retry loop that stops immediately if the user leaves the tab or disconnects.
     @MainActor
-    private func stopLiveView(ifMatching token: UUID? = nil) async {
+    private func handleLiveViewStreamInterruption(matching token: UUID) async {
+        guard liveViewSessionToken == token else { return }
+        await stopLiveView(ifMatching: token, userInitiated: false, preserveFrame: true)
+
+        guard !userStoppedLiveView, isViewVisible, client != nil else {
+            liveViewModel.clear()
+            statusText = "实时取景已停止"
+            return
+        }
+
+        liveViewReconnectTask?.cancel()
+        liveViewReconnectTask = Task { @MainActor in
+            for attempt in 1...5 {
+                guard !Task.isCancelled, !userStoppedLiveView, isViewVisible, let activeClient = self.client else {
+                    return
+                }
+                guard await activeClient.isSessionAlive() else { break }
+                liveViewReconnectAttempts = attempt
+                statusText = "取景流短暂中断，正在自动恢复（\(attempt)/5）..."
+                try? await Task.sleep(nanoseconds: UInt64(450_000_000 * attempt))
+                guard !Task.isCancelled, !userStoppedLiveView, isViewVisible, self.client != nil, !isLiveViewRunning else {
+                    return
+                }
+                await startLiveView()
+                if isLiveViewRunning {
+                    return
+                }
+            }
+            if !isLiveViewRunning {
+                liveViewModel.clear()
+                statusText = "实时取景已断开，点击右下角重新开启"
+            }
+        }
+    }
+
+    @MainActor
+    private func stopLiveView(
+        ifMatching token: UUID? = nil,
+        userInitiated: Bool = false,
+        preserveFrame: Bool = false
+    ) async {
         if let token, liveViewSessionToken != token { return }
+        if userInitiated {
+            userStoppedLiveView = true
+            liveViewReconnectAttempts = 0
+        }
         liveViewSessionToken = UUID()
         liveViewReceiverTask?.cancel()
         liveViewReceiverTask = nil
@@ -983,26 +1483,29 @@ struct RemoteControlView: View {
             liveViewStream = nil
         }
         isLiveViewRunning = false
-        liveViewModel.clear()
-        focusPoint = nil
+        if !preserveFrame {
+            liveViewModel.clear()
+        }
+        focusNormalizedPoint = nil
     }
 
     private func localizedPropName(_ code: SonyPropertyCode) -> String {
         switch code {
-        case .focusMode:       return "对焦模式"
-        case .focusArea:       return "对焦区域"
-        case .driveMode:       return "单拍/连拍"
-        case .focusIndication: return "合焦状态"
-        case .batteryLevel:    return "电量"
-        case .shutterSpeed:    return "快门"
-        case .fNumber:         return "光圈"
-        case .iso:             return "ISO"
-        case .exposureBias:    return "EV"
-        case .whiteBalance:    return "白平衡"
-        case .creativeLook:    return "滤镜"
-        case .pictureEffect:   return "效果"
-        case .recordingState:  return "录像"
-        case .liveViewURL:     return "取景"
+        case .focusMode:           return "对焦模式"
+        case .focusArea:           return "对焦区域"
+        case .driveMode:           return "单拍/连拍"
+        case .focusIndication:     return "合焦状态"
+        case .batteryLevel:        return "电量"
+        case .shutterSpeed:        return "快门"
+        case .fNumber:             return "光圈"
+        case .iso:                 return "ISO"
+        case .exposureBias:        return "EV"
+        case .whiteBalance:        return "白平衡"
+        case .creativeLook:        return "滤镜"
+        case .legacyCreativeStyle: return "滤镜"
+        case .pictureEffect:       return "效果"
+        case .recordingState:      return "录像"
+        case .liveViewURL:         return "取景"
         }
     }
 
@@ -1012,7 +1515,7 @@ struct RemoteControlView: View {
 }
 
 private struct LiveViewImageSurface: View {
-    let model: LiveViewModel
+    @ObservedObject var model: LiveViewModel
     let isConnected: Bool
 
     var body: some View {
@@ -1035,7 +1538,7 @@ private struct LiveViewImageSurface: View {
 }
 
 private struct LiveViewFPSLabel: View {
-    let model: LiveViewModel
+    @ObservedObject var model: LiveViewModel
 
     var body: some View {
         Text(String(format: "%.0f fps", model.fps))
@@ -1045,7 +1548,7 @@ private struct LiveViewFPSLabel: View {
 }
 
 private struct LiveViewHistogramContainer: View {
-    let model: LiveViewModel
+    @ObservedObject var model: LiveViewModel
 
     var body: some View {
         if let bins = model.histogramBins {
