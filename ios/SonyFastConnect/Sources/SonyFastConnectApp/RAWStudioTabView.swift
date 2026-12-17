@@ -10,9 +10,13 @@ import CoreLocation
 /// Lets users pick ARW / JPEG photos directly from the iPhone Photos library (including ARW originals
 /// previously saved by this app!), open from Files app (SSD / iCloud), or resume recently cached ARWs.
 struct RAWStudioTabView: View {
+    @ObservedObject var batchManager: BatchTransferManager
+    var onEnterHeavyEditor: () -> Void = {}
+
     @State private var selectedPickerItem: PhotosPickerItem?
     @State private var activeEditorSource: RAWEditorSource?
     @State private var showCanvasStudio: Bool = false
+    @State private var showSingleLivePhotoStudio: Bool = false
     @State private var showLivePhotoStudio: Bool = false
     @State private var showLUTManager: Bool = false
     @State private var showFilesImporter: Bool = false
@@ -32,8 +36,30 @@ struct RAWStudioTabView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
+                    if batchManager.isRunning {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("后台正在传输相机原图（\(batchManager.completedCount)/\(batchManager.queue.count)）")
+                                    .font(.caption.weight(.semibold))
+                                if !batchManager.currentFileName.isEmpty {
+                                    Text(batchManager.currentFileName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(12)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+
                     heroCard
                     canvasStudioCard
+                    singleLivePhotoCard
                     livePhotoCard
                     lutLibraryCard
 
@@ -83,20 +109,39 @@ struct RAWStudioTabView: View {
                     gpsLocation: writePhoneGPS ? locationProvider.latestLocation : nil,
                     onClose: { activeEditorSource = nil }
                 )
+                .onAppear { onEnterHeavyEditor() }
                 .darkPresentationBackground()
                 .preferredColorScheme(.dark)
             }
             .fullScreenCover(isPresented: $showCanvasStudio) {
                 CanvasStudioView(onClose: { showCanvasStudio = false })
+                    .onAppear { onEnterHeavyEditor() }
                     .darkPresentationBackground()
                     .preferredColorScheme(.dark)
+            }
+            .fullScreenCover(isPresented: $showSingleLivePhotoStudio, onDismiss: {
+                lutStore.reload()
+            }) {
+                LivePhotoStudioView(
+                    initialMode: .single,
+                    lockLayoutMode: true,
+                    onClose: { showSingleLivePhotoStudio = false }
+                )
+                .onAppear { onEnterHeavyEditor() }
+                .darkPresentationBackground()
+                .preferredColorScheme(.dark)
             }
             .fullScreenCover(isPresented: $showLivePhotoStudio, onDismiss: {
                 lutStore.reload()
             }) {
-                LivePhotoStudioView(onClose: { showLivePhotoStudio = false })
-                    .darkPresentationBackground()
-                    .preferredColorScheme(.dark)
+                LivePhotoStudioView(
+                    initialMode: .threePanelVertical,
+                    lockLayoutMode: false,
+                    onClose: { showLivePhotoStudio = false }
+                )
+                .onAppear { onEnterHeavyEditor() }
+                .darkPresentationBackground()
+                .preferredColorScheme(.dark)
             }
             .sheet(isPresented: $showLUTManager, onDismiss: {
                 lutStore.reload()
@@ -236,7 +281,7 @@ struct RAWStudioTabView: View {
         )
     }
 
-    private var livePhotoCard: some View {
+    private var singleLivePhotoCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
                 ZStack {
@@ -248,9 +293,46 @@ struct RAWStudioTabView: View {
                         .foregroundStyle(.primary)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("视频转 Live 实况图")
+                    Text("单视频转 Live 实况图")
                         .font(.headline)
-                    Text("单画面 / 三格横屏合并竖屏 · .cube LUT · 本机分辨率")
+                    Text("1.5~5 秒剪切 · 逐帧选封面 · .cube LUT 调色 · 原比例/多画幅")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            Button {
+                showSingleLivePhotoStudio = true
+            } label: {
+                Label("制作单视频 Live 图", systemImage: "livephoto")
+            }
+            .buttonStyle(AppleSecondaryPillStyle())
+        }
+        .padding(18)
+        .background(Color(uiColor: .secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(AppleTheme.hairline, lineWidth: 0.5)
+        )
+    }
+
+    private var livePhotoCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "rectangle.split.1x2")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("三格视频合 Live 实况图")
+                        .font(.headline)
+                    Text("1~3 段横屏合并竖屏电影感 · 逐帧选封面 · .cube LUT · 本机分辨率")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -260,7 +342,7 @@ struct RAWStudioTabView: View {
             Button {
                 showLivePhotoStudio = true
             } label: {
-                Label("制作 Live 实况图", systemImage: "rectangle.split.1x2")
+                Label("制作三格 Live 实况图", systemImage: "rectangle.split.1x2")
             }
             .buttonStyle(AppleSecondaryPillStyle())
         }

@@ -6,22 +6,7 @@ import SonyProtocolCore
 
 private struct LiveViewOverlayFlags: Sendable {
     var showHistogram: Bool
-    var showFocusPeaking: Bool
-}
-
-/// Isolated 30fps display state so updating viewfinder frames never re-evaluates
-/// `RemoteControlView`'s exposure strip, MF bar, or shutter deck.
-@MainActor
-final class LiveViewModel: ObservableObject {
-    @Published var image: UIImage?
-    @Published var histogramBins: [Float]?
-    @Published var fps: Double = 0
-
-    func clear() {
-        image = nil
-        histogramBins = nil
-        fps = 0
-    }
+    var maxFPS: Int
 }
 
 private enum CaptureMode: String, CaseIterable {
@@ -40,20 +25,27 @@ struct RemoteControlView: View {
     let autoStartLiveView: Bool
     let directShutter: Bool
     @Binding var statusText: String
+    @ObservedObject var batchManager: BatchTransferManager
 
-    // LiveView & overlays (30fps image/histogram/fps isolated in LiveViewModel)
-    @StateObject private var liveViewModel = LiveViewModel()
+    // LiveView & overlays (0Hz SwiftUI diff via @StateObject LiveViewController with zero @Published props)
+    @StateObject private var liveViewController = LiveViewController()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isLiveViewRunning: Bool = false
     @State private var isStartingLiveView: Bool = false
     @State private var liveViewReceiverTask: Task<Void, Never>?
     @State private var liveViewDecoderTask: Task<Void, Never>?
     @State private var liveViewStream: SonyLiveViewStream?
     @State private var liveViewSessionToken: UUID = UUID()
+    @AppStorage(AppPrefs.liveViewMaxFPS) private var liveViewMaxFPS: Int = 30
     @State private var overlayFlagsLock = OSAllocatedUnfairLock(
-        initialState: LiveViewOverlayFlags(showHistogram: true, showFocusPeaking: false)
+        initialState: LiveViewOverlayFlags(showHistogram: true, maxFPS: 30)
     )
     @State private var showHistogram: Bool = true
     @State private var showFocusPeaking: Bool = false
+    @State private var showZebra: Bool = false
+    @State private var activeLUTItem: StoredLUTItem?
+    @State private var lutLoadToken: UUID = UUID()
+    @ObservedObject private var lutStore = LUTLibraryStore.shared
     @State private var showMFBar: Bool = false
     @State private var focusNormalizedPoint: CGPoint?
     @State private var focusBoxColor: Color = AppleTheme.cameraGold
@@ -204,6 +196,20 @@ struct RemoteControlView: View {
             }
             Task { await stopLiveView(userInitiated: false) }
         }
+        .onChange(of: scenePhase) { newPhase in
+            switch newPhase {
+            case .background:
+                liveViewReconnectTask?.cancel()
+                liveViewReconnectTask = nil
+                Task { await stopLiveView(userInitiated: false, preserveFrame: true) }
+            case .active:
+                guard isViewVisible, !isTransferOnly, client != nil,
+                      autoStartLiveView, !isLiveViewRunning, !userStoppedLiveView else { return }
+                Task { await startLiveView() }
+            default:
+                break
+            }
+        }
         .onChange(of: client == nil) { isDisconnected in
             if isDisconnected {
                 liveViewReconnectTask?.cancel()
@@ -276,8 +282,34 @@ struct RemoteControlView: View {
 
             Spacer()
 
-            if isLiveViewRunning {
-                LiveViewFPSLabel(model: liveViewModel)
+            Menu {
+                ForEach(AppPrefs.liveViewFPSOptions, id: \.self) { fps in
+                    Button {
+                        liveViewMaxFPS = fps
+                        overlayFlagsLock.withLock { $0.maxFPS = fps }
+                    } label: {
+                        if liveViewMaxFPS == fps {
+                            Label("\(fps) fps", systemImage: "checkmark")
+                        } else {
+                            Text("\(fps) fps")
+                        }
+                    }
+                }
+            } label: {
+                if isLiveViewRunning {
+                    LiveViewFPSLabel(model: liveViewController.fpsModel)
+                } else {
+                    Text("\(liveViewMaxFPS) FPS")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+            }
+            .onChange(of: liveViewMaxFPS) { newFPS in
+                overlayFlagsLock.withLock { $0.maxFPS = newFPS }
             }
 
             Button {
@@ -295,6 +327,22 @@ struct RemoteControlView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
+        .overlay(alignment: .bottom) {
+            if batchManager.isPausedForLiveView {
+                Label(
+                    "已暂停传图（\(batchManager.completedCount)/\(batchManager.queue.count)）· 离开取景自动续传",
+                    systemImage: "pause.circle.fill"
+                )
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.orange.opacity(0.82))
+                .clipShape(Capsule())
+                .offset(y: 26)
+            }
+        }
+        .zIndex(1)
     }
 
     // MARK: - 2. Viewfinder Canvas + Floating HUD + Zoom & Dynamic Focus Box
@@ -376,8 +424,8 @@ struct RemoteControlView: View {
 
     /// Computes the exact fitted image sub-rect inside the viewfinder container (handles 16:9 video, 4:3, 1:1, 3:2).
     private func fittedLiveViewRect(in container: CGSize) -> CGRect {
-        guard let imgSize = liveViewModel.image?.size,
-              imgSize.width > 0, imgSize.height > 0,
+        let imgSize = liveViewController.layoutModel.frameSize
+        guard imgSize.width > 0, imgSize.height > 0,
               container.width > 0, container.height > 0 else {
             return CGRect(origin: .zero, size: container)
         }
@@ -412,46 +460,76 @@ struct RemoteControlView: View {
 
     private var viewfinderCanvas: some View {
         GeometryReader { geo in
-            let imgRect = fittedLiveViewRect(in: geo.size)
-            let spec = focusBoxSpec(in: imgRect.size)
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color(white: 0.08))
 
-                // Zoomable & pannable viewfinder layer (image + dynamic focus box move together)
+                // Zoomable & pannable viewfinder layer (gestures attached ONLY here, never on HUD overlays)
                 ZStack {
                     LiveViewImageSurface(
-                        model: liveViewModel,
+                        layoutModel: liveViewController.layoutModel,
+                        renderer: liveViewController.renderer,
                         isConnected: client != nil
                     )
 
                     if let norm = focusNormalizedPoint {
-                        let pt = CGPoint(
-                            x: imgRect.minX + norm.x * imgRect.width,
-                            y: imgRect.minY + norm.y * imgRect.height
+                        LiveViewFocusOverlay(
+                            layoutModel: liveViewController.layoutModel,
+                            containerSize: geo.size,
+                            normalizedPoint: norm,
+                            focusBoxColor: focusBoxColor,
+                            vfZoomScale: vfZoomScale,
+                            focusAreaRaw: UInt16(truncatingIfNeeded: properties[SonyPropertyCode.focusArea.rawValue]?.currentInt ?? 0x0102)
                         )
-                        ZStack {
-                            if spec.isExpandedSpot {
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(focusBoxColor.opacity(0.75), style: StrokeStyle(lineWidth: 1.5 / vfZoomScale, dash: [5, 4]))
-                                    .frame(width: spec.width * 1.55, height: spec.height * 1.55)
-                            }
-                            if spec.isTracking {
-                                RoundedRectangle(cornerRadius: 5)
-                                    .stroke(focusBoxColor.opacity(0.85), lineWidth: 1.5 / vfZoomScale)
-                                    .frame(width: spec.width + 8, height: spec.height + 8)
-                            }
-                            RoundedRectangle(cornerRadius: 3)
-                                .stroke(focusBoxColor, lineWidth: 2.2 / vfZoomScale)
-                                .frame(width: spec.width, height: spec.height)
-                        }
-                        .position(pt)
-                        .transition(.opacity)
                     }
                 }
                 .scaleEffect(vfZoomScale)
                 .offset(vfPanOffset)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+                .gesture(
+                    SpatialTapGesture()
+                        .onEnded { value in
+                            guard client != nil, isLiveViewRunning, geo.size.width > 0, geo.size.height > 0,
+                                  let norm = normalizedSensorPoint(from: value.location, in: geo.size) else { return }
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                focusNormalizedPoint = norm
+                            }
+                            Task { await performTouchFocus(nx: norm.x, ny: norm.y) }
+                        }
+                )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { scale in
+                            let next = min(max(vfLastZoomScale * scale, 1.0), 5.0)
+                            vfZoomScale = next
+                            vfPanOffset = clampedViewfinderPan(vfPanOffset, in: geo.size, scale: next)
+                        }
+                        .onEnded { _ in
+                            if vfZoomScale <= 1.05 {
+                                withAnimation(.easeOut(duration: 0.18)) { resetViewfinderZoom() }
+                            } else {
+                                vfLastZoomScale = vfZoomScale
+                                vfPanOffset = clampedViewfinderPan(vfPanOffset, in: geo.size, scale: vfZoomScale)
+                                vfLastPanOffset = vfPanOffset
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            guard vfZoomScale > 1.05 else { return }
+                            let proposed = CGSize(
+                                width: vfLastPanOffset.width + value.translation.width,
+                                height: vfLastPanOffset.height + value.translation.height
+                            )
+                            vfPanOffset = clampedViewfinderPan(proposed, in: geo.size, scale: vfZoomScale)
+                        }
+                        .onEnded { _ in
+                            vfLastPanOffset = vfPanOffset
+                        }
+                )
 
                 // Crisp 120ms shutter flash confirmation
                 if showShutterFlash {
@@ -485,35 +563,102 @@ struct RemoteControlView: View {
                             .padding(.vertical, 4)
                             .background(.black.opacity(0.75))
                             .clipShape(Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                         }
                         if hasTouchTracking {
                             hudPill("取消追踪", active: true, activeColor: AppleTheme.cameraGold) {
                                 Task { await performCancelTouchTracking() }
                             }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                         }
-                        Spacer()
-                        hudPill(
-                            vfZoomScale > 1.05 ? String(format: "%.1f×", vfZoomScale) : "放大",
-                            active: vfZoomScale > 1.05,
-                            activeColor: AppleTheme.cameraGold
-                        ) {
-                            cycleViewfinderZoom()
-                        }
-                        hudPill("人眼锁", active: isAFHeld, activeColor: .green) {
-                            Task { await toggleAFHold() }
-                        }
-                        hudPill("直方图", active: showHistogram, activeColor: .blue) {
-                            showHistogram.toggle()
-                            overlayFlagsLock.withLock { $0.showHistogram = showHistogram }
-                        }
-                        hudPill("峰值", active: showFocusPeaking, activeColor: .red) {
-                            showFocusPeaking.toggle()
-                            overlayFlagsLock.withLock { $0.showFocusPeaking = showFocusPeaking }
-                        }
-                        hudPill("MF", active: showMFBar || isCameraInMF, activeColor: AppleTheme.cameraGold) {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                activeInlinePropCode = nil
-                                showMFBar.toggle()
+                        Spacer(minLength: 4)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                hudPill(
+                                    vfZoomScale > 1.05 ? String(format: "%.1f×", vfZoomScale) : "放大",
+                                    active: vfZoomScale > 1.05,
+                                    activeColor: AppleTheme.cameraGold
+                                ) {
+                                    cycleViewfinderZoom()
+                                }
+                                hudPill("人眼锁", active: isAFHeld, activeColor: .green) {
+                                    Task { await toggleAFHold() }
+                                }
+                                hudPill("直方图", active: showHistogram, activeColor: .blue) {
+                                    showHistogram.toggle()
+                                    overlayFlagsLock.withLock { $0.showHistogram = showHistogram }
+                                    if !showHistogram {
+                                        liveViewController.histogramModel.clear()
+                                    }
+                                }
+                                hudPill("峰值", active: showFocusPeaking, activeColor: .red) {
+                                    showFocusPeaking.toggle()
+                                    liveViewController.renderer.showFocusPeaking = showFocusPeaking
+                                }
+                                hudPill("斑马", active: showZebra, activeColor: .orange) {
+                                    showZebra.toggle()
+                                    liveViewController.renderer.showZebra = showZebra
+                                }
+                                Menu {
+                                    Button {
+                                        lutLoadToken = UUID()
+                                        activeLUTItem = nil
+                                        liveViewController.renderer.applyPreparedLUT(nil)
+                                    } label: {
+                                        if activeLUTItem == nil {
+                                            Label("原片（无 LUT）", systemImage: "checkmark")
+                                        } else {
+                                            Text("原片（无 LUT）")
+                                        }
+                                    }
+                                    if !lutStore.savedLUTs.isEmpty {
+                                        Divider()
+                                        ForEach(lutStore.savedLUTs) { item in
+                                            Button {
+                                                let token = UUID()
+                                                lutLoadToken = token
+                                                Task.detached(priority: .userInitiated) {
+                                                    do {
+                                                        let parsed = try ParsedCubeLUT.parse(from: item.fileURL)
+                                                        let prepared = PreparedMetalLUT.prepare(from: parsed)
+                                                        await MainActor.run {
+                                                            guard self.lutLoadToken == token else { return }
+                                                            self.activeLUTItem = item
+                                                            self.liveViewController.renderer.applyPreparedLUT(prepared)
+                                                        }
+                                                    } catch {
+                                                        await MainActor.run {
+                                                            guard self.lutLoadToken == token else { return }
+                                                            self.statusText = "加载 LUT 失败：\(error.localizedDescription)"
+                                                        }
+                                                    }
+                                                }
+                                            } label: {
+                                                if activeLUTItem == item {
+                                                    Label(item.name, systemImage: "checkmark")
+                                                } else {
+                                                    Text(item.name)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Text(activeLUTItem == nil ? "LUT" : "LUT✓")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(activeLUTItem != nil ? .white : .white.opacity(0.85))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(activeLUTItem != nil ? Color.purple : Color.black.opacity(0.55))
+                                        .clipShape(Capsule())
+                                }
+                                hudPill("MF", active: showMFBar || isCameraInMF, activeColor: AppleTheme.cameraGold) {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        activeInlinePropCode = nil
+                                        showMFBar.toggle()
+                                    }
+                                }
                             }
                         }
                     }
@@ -524,57 +669,13 @@ struct RemoteControlView: View {
                     if showHistogram && isLiveViewRunning {
                         HStack {
                             Spacer()
-                            LiveViewHistogramContainer(model: liveViewModel)
+                            LiveViewHistogramContainer(model: liveViewController.histogramModel)
                                 .frame(width: 108, height: 44)
                                 .padding(8)
                         }
                     }
                 }
             }
-            .contentShape(Rectangle())
-            .gesture(
-                SpatialTapGesture()
-                    .onEnded { value in
-                        guard client != nil, isLiveViewRunning, geo.size.width > 0, geo.size.height > 0,
-                              let norm = normalizedSensorPoint(from: value.location, in: geo.size) else { return }
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            focusNormalizedPoint = norm
-                        }
-                        Task { await performTouchFocus(nx: norm.x, ny: norm.y) }
-                    }
-            )
-            .simultaneousGesture(
-                MagnificationGesture()
-                    .onChanged { scale in
-                        let next = min(max(vfLastZoomScale * scale, 1.0), 5.0)
-                        vfZoomScale = next
-                        vfPanOffset = clampedViewfinderPan(vfPanOffset, in: geo.size, scale: next)
-                    }
-                    .onEnded { _ in
-                        if vfZoomScale <= 1.05 {
-                            withAnimation(.easeOut(duration: 0.18)) { resetViewfinderZoom() }
-                        } else {
-                            vfLastZoomScale = vfZoomScale
-                            vfPanOffset = clampedViewfinderPan(vfPanOffset, in: geo.size, scale: vfZoomScale)
-                            vfLastPanOffset = vfPanOffset
-                        }
-                    }
-            )
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { value in
-                        guard vfZoomScale > 1.05 else { return }
-                        let proposed = CGSize(
-                            width: vfLastPanOffset.width + value.translation.width,
-                            height: vfLastPanOffset.height + value.translation.height
-                        )
-                        vfPanOffset = clampedViewfinderPan(proposed, in: geo.size, scale: vfZoomScale)
-                    }
-                    .onEnded { _ in
-                        vfLastPanOffset = vfPanOffset
-                    }
-            )
         }
         .aspectRatio(3.0 / 2.0, contentMode: .fit)
         .padding(.horizontal, 8)
@@ -1346,11 +1447,21 @@ struct RemoteControlView: View {
     @MainActor
     private func startLiveView() async {
         guard let client, !isLiveViewRunning, !isStartingLiveView else { return }
+        // Option A concurrency: gracefully pause active batch transfer at chunk boundary before LiveView.
+        if batchManager.isRunning {
+            batchManager.pauseForLiveView()
+        }
         isStartingLiveView = true
         defer { isStartingLiveView = false }
         statusText = "正在开启实时取景..."
         do {
             let stream = try await client.openLiveViewStream()
+            // Guard against the user leaving the Remote tab or stopping LiveView while opening.
+            guard isViewVisible, !userStoppedLiveView, self.client != nil else {
+                await stream.close()
+                batchManager.resumeIfPausedForLiveView()
+                return
+            }
             let token = UUID()
             liveViewSessionToken = token
             liveViewStream = stream
@@ -1359,13 +1470,15 @@ struct RemoteControlView: View {
 
             overlayFlagsLock.withLock {
                 $0.showHistogram = showHistogram
-                $0.showFocusPeaking = showFocusPeaking
+                $0.maxFPS = liveViewMaxFPS
             }
+            liveViewController.renderer.showFocusPeaking = showFocusPeaking
+            liveViewController.renderer.showZebra = showZebra
 
             // Decouple network drain from decode/analyze via bufferingNewest(1) so stale frames drop automatically.
             let (frameStream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
             let flagsLock = overlayFlagsLock
-            let model = liveViewModel
+            let controller = liveViewController
 
             liveViewReceiverTask = Task.detached(priority: .userInitiated) {
                 defer { continuation.finish() }
@@ -1386,18 +1499,29 @@ struct RemoteControlView: View {
                 }
             }
 
+            let useMetal = controller.renderer.isMetalAvailable
             liveViewDecoderTask = Task.detached(priority: .userInitiated) {
                 let processor = LiveViewProcessor()
                 var frames = 0
                 var windowStart = Date()
+                var lastDecodedUptime: TimeInterval = 0
                 for await jpeg in frameStream {
                     if Task.isCancelled { break }
                     let flags = flagsLock.withLock { $0 }
+                    let nowUptime = ProcessInfo.processInfo.systemUptime
+                    if flags.maxFPS < 30 {
+                        let minInterval = (1.0 / Double(max(10, flags.maxFPS))) - 0.002
+                        if (nowUptime - lastDecodedUptime) < minInterval {
+                            continue
+                        }
+                    }
                     guard let analysis = processor.process(
                         jpegData: jpeg,
                         enableHistogram: flags.showHistogram,
-                        enableFocusPeaking: flags.showFocusPeaking
+                        targetFPS: flags.maxFPS,
+                        outputBGRXForMetal: useMetal
                     ) else { continue }
+                    lastDecodedUptime = nowUptime
 
                     frames += 1
                     let now = Date()
@@ -1410,17 +1534,21 @@ struct RemoteControlView: View {
                     }
                     await MainActor.run {
                         guard self.liveViewSessionToken == token, self.isLiveViewRunning else { return }
-                        self.liveViewReconnectAttempts = 0
-                        model.image = analysis.image
-                        model.histogramBins = analysis.histogramBins
+                        if self.liveViewReconnectAttempts != 0 {
+                            self.liveViewReconnectAttempts = 0
+                        }
+                        controller.presentFrame(analysis)
                         if let fps = computedFPS {
-                            model.fps = fps
+                            controller.fpsModel.fps = fps
                         }
                     }
                 }
             }
         } catch {
             statusText = "开启取景失败：\(error.localizedDescription)"
+            if liveViewReconnectAttempts == 0 {
+                batchManager.resumeIfPausedForLiveView()
+            }
         }
     }
 
@@ -1432,7 +1560,7 @@ struct RemoteControlView: View {
         await stopLiveView(ifMatching: token, userInitiated: false, preserveFrame: true)
 
         guard !userStoppedLiveView, isViewVisible, client != nil else {
-            liveViewModel.clear()
+            liveViewController.clear()
             statusText = "实时取景已停止"
             return
         }
@@ -1456,8 +1584,9 @@ struct RemoteControlView: View {
                 }
             }
             if !isLiveViewRunning {
-                liveViewModel.clear()
+                liveViewController.clear()
                 statusText = "实时取景已断开，点击右下角重新开启"
+                batchManager.resumeIfPausedForLiveView()
             }
         }
     }
@@ -1484,7 +1613,10 @@ struct RemoteControlView: View {
         }
         isLiveViewRunning = false
         if !preserveFrame {
-            liveViewModel.clear()
+            liveViewController.clear()
+        }
+        if userInitiated || !isViewVisible {
+            batchManager.resumeIfPausedForLiveView()
         }
         focusNormalizedPoint = nil
     }
@@ -1514,31 +1646,97 @@ struct RemoteControlView: View {
     }
 }
 
+private struct LiveViewFocusOverlay: View {
+    @ObservedObject var layoutModel: LiveViewLayoutModel
+    let containerSize: CGSize
+    let normalizedPoint: CGPoint
+    let focusBoxColor: Color
+    let vfZoomScale: CGFloat
+    let focusAreaRaw: UInt16
+
+    var body: some View {
+        let imgRect = fittedRect()
+        let spec = boxSpec(in: imgRect.size)
+        let pt = CGPoint(
+            x: imgRect.minX + normalizedPoint.x * imgRect.width,
+            y: imgRect.minY + normalizedPoint.y * imgRect.height
+        )
+        ZStack {
+            if spec.isExpandedSpot {
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(focusBoxColor.opacity(0.75), style: StrokeStyle(lineWidth: 1.5 / vfZoomScale, dash: [5, 4]))
+                    .frame(width: spec.width * 1.55, height: spec.height * 1.55)
+            }
+            if spec.isTracking {
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(focusBoxColor.opacity(0.85), lineWidth: 1.5 / vfZoomScale)
+                    .frame(width: spec.width + 8, height: spec.height + 8)
+            }
+            RoundedRectangle(cornerRadius: 3)
+                .stroke(focusBoxColor, lineWidth: 2.2 / vfZoomScale)
+                .frame(width: spec.width, height: spec.height)
+        }
+        .position(pt)
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
+
+    private func fittedRect() -> CGRect {
+        let imgSize = layoutModel.frameSize
+        guard imgSize.width > 0, imgSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return CGRect(origin: .zero, size: containerSize)
+        }
+        let scale = min(containerSize.width / imgSize.width, containerSize.height / imgSize.height)
+        let w = imgSize.width * scale
+        let h = imgSize.height * scale
+        return CGRect(x: (containerSize.width - w) / 2, y: (containerSize.height - h) / 2, width: w, height: h)
+    }
+
+    private func boxSpec(in size: CGSize) -> (width: CGFloat, height: CGFloat, isTracking: Bool, isExpandedSpot: Bool) {
+        let isTracking = (focusAreaRaw & 0x0400) != 0
+        let base = focusAreaRaw & 0x03FF
+        let side = min(size.width, size.height)
+        switch base {
+        case 0x0101: return (size.width * 0.42, size.height * 0.36, isTracking, false)
+        case 0x0102: return (side * 0.36, side * 0.36, isTracking, false)
+        case 0x0103: return (side * 0.24, side * 0.24, isTracking, false)
+        case 0x0104: return (side * 0.14, side * 0.14, isTracking, false)
+        case 0x0105: return (side * 0.22, side * 0.22, isTracking, false)
+        case 0x0106: return (side * 0.32, side * 0.32, isTracking, false)
+        case 0x0107: return (side * 0.17, side * 0.17, isTracking, true)
+        default:     return (side * 0.22, side * 0.22, isTracking, false)
+        }
+    }
+}
+
 private struct LiveViewImageSurface: View {
-    @ObservedObject var model: LiveViewModel
+    @ObservedObject var layoutModel: LiveViewLayoutModel
+    let renderer: LiveViewMetalRenderer
     let isConnected: Bool
 
     var body: some View {
-        if let img = model.image {
-            Image(uiImage: img)
-                .resizable()
-                .scaledToFit()
+        ZStack {
+            LiveViewDisplayView(renderer: renderer)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
-        } else {
-            VStack(spacing: 10) {
-                Image(systemName: isConnected ? "camera.viewfinder" : "wifi.slash")
-                    .font(.largeTitle)
-                    .foregroundStyle(.white.opacity(0.35))
-                Text(isConnected ? "点击右下角开启实时取景" : "请先在“相机”页一键连接")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.5))
+                .opacity(layoutModel.hasFrame ? 1 : 0)
+
+            if !layoutModel.hasFrame {
+                VStack(spacing: 10) {
+                    Image(systemName: isConnected ? "camera.viewfinder" : "wifi.slash")
+                        .font(.largeTitle)
+                        .foregroundStyle(.white.opacity(0.35))
+                    Text(isConnected ? "点击右下角开启实时取景" : "请先在“相机”页一键连接")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.5))
+                }
             }
         }
     }
 }
 
 private struct LiveViewFPSLabel: View {
-    @ObservedObject var model: LiveViewModel
+    @ObservedObject var model: LiveViewFPSModel
 
     var body: some View {
         Text(String(format: "%.0f fps", model.fps))
@@ -1548,10 +1746,10 @@ private struct LiveViewFPSLabel: View {
 }
 
 private struct LiveViewHistogramContainer: View {
-    @ObservedObject var model: LiveViewModel
+    @ObservedObject var model: LiveViewHistogramModel
 
     var body: some View {
-        if let bins = model.histogramBins {
+        if let bins = model.bins {
             HistogramOverlayView(bins: bins)
         }
     }

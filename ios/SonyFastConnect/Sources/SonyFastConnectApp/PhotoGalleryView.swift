@@ -31,16 +31,26 @@ struct PhotoGalleryView: View {
     let client: (any SonyCameraClient)?
     @Binding var mediaItems: [CameraMediaItem]
     @Binding var selectedSlotFilter: Int
+    @ObservedObject var batchManager: BatchTransferManager
+    let cache: BoundedImageCache
+    let isGalleryActive: Bool
 
     @State private var visibleLimit: Int = 60
     @State private var isLoadingMedia: Bool = false
     @State private var downloadingItemKey: String?
     @State private var toastMessage: String?
     @State private var toastToken: UUID = UUID()
-    @State private var cache = BoundedImageCache()
-    @State private var cacheRevision: Int = 0
-    @State private var loadingKeys: Set<String> = []
+    @State private var previewScheduler = CameraPreviewScheduler()
+    @State private var schedulerPauseGen: UInt64 = 0
+    @State private var inFlightFullLoads: [String: Task<UIImage?, Never>] = [:]
     @State private var pagerSelection: Int?
+
+    // Memoized derived gallery lists (avoid recomputing filter/sort/DateFormatter on unrelated state changes)
+    @State private var cachedFiltered: [CameraMediaItem] = []
+    @State private var cachedUnimported: [CameraMediaItem] = []
+    @State private var cachedDisplayed: [CameraMediaItem] = []
+    @State private var cachedIndexByKey: [String: Int] = [:]
+    @State private var cachedGroups: [DatePhotoGroup] = []
 
     // Date jump & drag multi-select
     @State private var showDateJumper: Bool = false
@@ -58,8 +68,8 @@ struct PhotoGalleryView: View {
     @State private var isSelecting: Bool = false
     @State private var selectedKeys: Set<String> = []
     @StateObject private var importedStore = ImportedIndexStore()
-    @StateObject private var batchManager = BatchTransferManager()
     @State private var libraryIndex: PhotoLibraryIndex?
+    @State private var libraryIndexVersion: Int = 0
 
     // GPS geotagging
     @AppStorage("sfc.photos.writeGPS") private var writePhoneGPS: Bool = true
@@ -70,6 +80,11 @@ struct PhotoGalleryView: View {
     @State private var pendingEditorSource: RAWEditorSource?
     // Parsed EXIF per media uniqueKey (extracted from screennail or downloaded original)
     @State private var exifByKey: [String: PhotoEXIFInfo] = [:]
+    @State private var noEXIFKeys: Set<String> = []
+
+    private var isBatchActive: Bool {
+        batchManager.isRunning || batchManager.isPausedForLiveView
+    }
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 3),
@@ -130,17 +145,39 @@ struct PhotoGalleryView: View {
         item.createdAt.map { Self.dayFormatter.string(from: $0) } ?? "未知日期"
     }
 
-    var body: some View {
+    @MainActor
+    private func recomputeDerivedState() {
         let filtered = computeFilteredItems()
-        let unimportedItems = filtered.filter { !isAlreadyImported($0) }
+        let unimported = filtered.filter { !isAlreadyImported($0) }
         let displayed = Array(filtered.prefix(visibleLimit))
         let indexByKey = Dictionary(uniqueKeysWithValues: displayed.enumerated().map { ($1.uniqueKey, $0) })
         let groups = groupByDate(displayed)
+        cachedFiltered = filtered
+        cachedUnimported = unimported
+        cachedDisplayed = displayed
+        cachedIndexByKey = indexByKey
+        cachedGroups = groups
+    }
+
+    @MainActor
+    private func syncSchedulerState() {
+        schedulerPauseGen &+= 1
+        let gen = schedulerPauseGen
+        let shouldPause = !isGalleryActive || batchManager.isRunning || downloadingItemKey != nil
+        Task { await previewScheduler.setPaused(shouldPause, generation: gen) }
+    }
+
+    var body: some View {
+        let filtered = cachedFiltered
+        let unimportedItems = cachedUnimported
+        let displayed = cachedDisplayed
+        let indexByKey = cachedIndexByKey
+        let groups = cachedGroups
 
         NavigationStack {
             ZStack(alignment: .bottom) {
                 VStack(spacing: 0) {
-                    if batchManager.isRunning || !batchManager.queue.isEmpty || !batchManager.statusBanner.isEmpty {
+                    if batchManager.isRunning || batchManager.isPausedForLiveView || !batchManager.queue.isEmpty || !batchManager.statusBanner.isEmpty {
                         batchProgressBanner
                             .padding(.top, 6)
                     }
@@ -155,10 +192,16 @@ struct PhotoGalleryView: View {
                                     Section {
                                         LazyVGrid(columns: gridColumns, spacing: 3) {
                                             ForEach(group.items, id: \.uniqueKey) { item in
-                                                thumbnailCell(for: item)
-                                                    .task(id: item.uniqueKey) {
-                                                        await loadPreviewIfNeeded(for: item, requireFull: false)
-                                                    }
+                                                ThumbnailCellView(
+                                                    item: item,
+                                                    initialImage: cache.gridImage(for: ThumbnailCacheKey.memoryKey(for: item)),
+                                                    isSelecting: isSelecting,
+                                                    isPicked: selectedKeys.contains(item.uniqueKey),
+                                                    isImported: isAlreadyImported(item),
+                                                    isDownloading: downloadingItemKey == item.uniqueKey,
+                                                    isTransferIdle: !batchManager.isRunning && downloadingItemKey == nil,
+                                                    loadGridImage: { await loadGridThumbnail(for: item) }
+                                                )
                                                     .onTapGesture {
                                                         if isSelecting {
                                                             toggleSelection(item)
@@ -288,7 +331,7 @@ struct PhotoGalleryView: View {
                 }
 
                 // Floating 1-tap incremental import pill
-                if !isSelecting && !batchManager.isRunning && !unimportedItems.isEmpty, let activeClient = client {
+                if !isSelecting && !batchManager.isRunning && !batchManager.isPausedForLiveView && !unimportedItems.isEmpty, let activeClient = client {
                     Button {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         resetSelectDragState()
@@ -348,7 +391,7 @@ struct PhotoGalleryView: View {
                                 .font(.caption2)
                         }
                     }
-                    .disabled(batchManager.isRunning)
+                    .disabled(isBatchActive)
                 }
 
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -422,23 +465,36 @@ struct PhotoGalleryView: View {
                                 resetSelectDragState()
                             }
                         }
-                        .disabled(batchManager.isRunning)
+                        .disabled(isBatchActive)
                     }
                 }
             }
             .onChange(of: selectedSlotFilter) { _ in
                 selectedKeys.removeAll()
                 resetSelectDragState()
+                recomputeDerivedState()
                 if client != nil {
                     Task { await refreshMediaList() }
                 }
             }
+            .onChange(of: mediaItems) { _ in recomputeDerivedState() }
+            .onChange(of: formatFilter) { _ in recomputeDerivedState() }
+            .onChange(of: onlyUnimported) { _ in recomputeDerivedState() }
+            .onChange(of: newestFirst) { _ in recomputeDerivedState() }
+            .onChange(of: visibleLimit) { _ in recomputeDerivedState() }
+            .onChange(of: importedStore.importedKeys) { _ in recomputeDerivedState() }
+            .onChange(of: libraryIndexVersion) { _ in recomputeDerivedState() }
+            .onChange(of: isGalleryActive) { _ in syncSchedulerState() }
+            .onChange(of: batchManager.isRunning) { _ in syncSchedulerState() }
+            .onChange(of: downloadingItemKey) { _ in syncSchedulerState() }
             .sheet(isPresented: $showDateJumper) {
                 DateJumpSheet(items: filtered) { day in
                     jumpToDate(day, in: filtered)
                 }
             }
             .onAppear {
+                recomputeDerivedState()
+                syncSchedulerState()
                 if writePhoneGPS { locationProvider.startUpdating() }
                 if client != nil && mediaItems.filter({ Int($0.slot) == selectedSlotFilter }).isEmpty && !isLoadingMedia {
                     Task { await refreshMediaList() }
@@ -461,13 +517,13 @@ struct PhotoGalleryView: View {
                         items: displayed,
                         initialIndex: startIndex,
                         cache: cache,
-                        cacheRevision: cacheRevision,
                         exifByKey: exifByKey,
+                        noEXIFKeys: noEXIFKeys,
                         downloadingItemKey: downloadingItemKey,
                         toastMessage: toastMessage,
                         importedStore: importedStore,
-                        onLoadPreview: { item in
-                            await loadPreviewIfNeeded(for: item, requireFull: true)
+                        onLoadFullPreview: { item, priority in
+                            await loadFullPreview(for: item, priority: priority)
                         },
                         onDownload: { item in
                             await downloadAndSaveOriginal(item)
@@ -495,9 +551,11 @@ struct PhotoGalleryView: View {
             .onChange(of: client == nil) { isDisconnected in
                 if isDisconnected {
                     batchManager.cancel()
-                    cache.clearAll()
+                    // Keep RAM & disk caches across brief Wi-Fi drops (keyed by stable content fingerprint).
                     exifByKey.removeAll()
-                    loadingKeys.removeAll()
+                    noEXIFKeys.removeAll()
+                    inFlightFullLoads.values.forEach { $0.cancel() }
+                    inFlightFullLoads.removeAll()
                     selectedKeys.removeAll()
                     isSelecting = false
                     pagerSelection = nil
@@ -545,7 +603,7 @@ struct PhotoGalleryView: View {
                     .font(.caption.weight(.medium))
                     .lineLimit(2)
                 Spacer()
-                if batchManager.isRunning {
+                if isBatchActive {
                     Button("取消", role: .destructive) {
                         batchManager.cancel()
                     }
@@ -644,82 +702,15 @@ struct PhotoGalleryView: View {
                     .foregroundStyle(Color(uiColor: .systemBackground))
                     .padding(.horizontal, 16)
                     .padding(.vertical, 9)
-                    .background(Color.primary.opacity(selectedItems.isEmpty || client == nil || batchManager.isRunning ? 0.35 : 1.0))
+                    .background(Color.primary.opacity(selectedItems.isEmpty || client == nil || isBatchActive ? 0.35 : 1.0))
                     .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(selectedItems.isEmpty || client == nil || batchManager.isRunning)
+            .disabled(selectedItems.isEmpty || client == nil || isBatchActive)
         }
         .padding(.horizontal)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial)
-    }
-
-    @ViewBuilder
-    private func thumbnailCell(for item: CameraMediaItem) -> some View {
-        let _ = cacheRevision
-        let isPicked = selectedKeys.contains(item.uniqueKey)
-        let imported = isAlreadyImported(item)
-
-        ZStack {
-            Rectangle()
-                .fill(Color.secondary.opacity(0.15))
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    if let img = cache.gridImage(for: item.uniqueKey) {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
-                    } else if loadingKeys.contains(item.uniqueKey) {
-                        ProgressView().scaleEffect(0.75)
-                    } else {
-                        Image(systemName: "photo").foregroundStyle(.secondary.opacity(0.5))
-                    }
-                }
-                .clipped()
-
-            VStack {
-                HStack {
-                    if isSelecting {
-                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
-                            .font(.title3)
-                            .foregroundStyle(isPicked ? .blue : .white)
-                            .shadow(radius: 2)
-                            .padding(4)
-                    } else if imported {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                            .background(Circle().fill(.white).padding(1))
-                            .padding(4)
-                    }
-                    Spacer()
-                }
-                Spacer()
-                HStack {
-                    Spacer()
-                    Text(item.fileExtension.uppercased())
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
-                        .background(item.isJPEG ? Color.blue.opacity(0.85) : Color.black.opacity(0.65))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .padding(4)
-                }
-            }
-
-            if isPicked && isSelecting {
-                RoundedRectangle(cornerRadius: 3)
-                    .stroke(Color.blue, lineWidth: 3)
-            }
-
-            if downloadingItemKey == item.uniqueKey {
-                Color.black.opacity(0.45)
-                ProgressView().tint(.white)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 3))
     }
 
     // MARK: - Actions
@@ -823,6 +814,8 @@ struct PhotoGalleryView: View {
             guard UInt32(selectedSlotFilter) == slot else { return }
             mediaItems = items
             exifByKey.removeAll()
+            noEXIFKeys.removeAll()
+            recomputeDerivedState()
             // 照片库扫描在后台进行，按拍摄日期区间 SQLite 谓词过滤（<5ms）。
             Task { await refreshLibraryIndex() }
         } catch {
@@ -836,47 +829,131 @@ struct PhotoGalleryView: View {
     private func refreshLibraryIndex() async {
         guard PhotoLibraryImporter.hasReadAccess() else { return }
         libraryIndex = await PhotoLibraryImporter.buildIndex(for: mediaItems)
+        libraryIndexVersion &+= 1
     }
 
+    /// Two-tier grid thumbnail loader:
+    /// RAM cache -> Persistent Disk cache (available even during active transfers) -> LIFO `fetchThumbnail`.
     @MainActor
-    private func loadPreviewIfNeeded(for item: CameraMediaItem, requireFull: Bool) async {
-        let key = item.uniqueKey
-        let alreadyHave = requireFull ? (cache.fullImage(for: key) != nil) : (cache.gridImage(for: key) != nil)
+    private func loadGridThumbnail(for item: CameraMediaItem) async -> UIImage? {
+        let memKey = ThumbnailCacheKey.memoryKey(for: item)
+        if let cached = cache.gridImage(for: memKey) {
+            return cached
+        }
+
+        // Check persistent disk cache first (works with 0 camera I/O even while transferring).
+        let thumbDiskKey = ThumbnailCacheKey.diskKey(for: item, tier: .thumb)
+        if let thumbDiskKey, let diskData = await ThumbnailDiskCache.shared.load(diskKey: thumbDiskKey) {
+            if let img = await BoundedImageCache.decodeOffMain(data: diskData, maxPixelSize: 360) {
+                cache.storeGrid(img, for: memKey)
+                return img
+            }
+        }
+
         guard downloadingItemKey == nil,
               !batchManager.isRunning,
-              !alreadyHave,
-              !loadingKeys.contains(key),
               let client else {
-            return
+            return nil
         }
-        loadingKeys.insert(key)
-        defer { loadingKeys.remove(key) }
+
         do {
-            let raw = try await client.fetchScreennail(item: item)
-            guard !raw.isEmpty, !Task.isCancelled else { return }
-            // Extract EXIF on first screennail fetch (zero extra network round-trips when opening viewer).
-            if exifByKey[key] == nil, let exif = ImageIOEXIFReader.extract(from: raw) {
-                exifByKey[key] = exif
+            let raw = try await previewScheduler.run(priority: .visibleGrid) {
+                try await client.fetchThumbnail(item: item)
             }
-            if requireFull {
-                if let full = await BoundedImageCache.decodeOffMain(data: raw, maxPixelSize: 1620) {
-                    cache.storeFull(full, for: key)
-                }
-                if cache.gridImage(for: key) == nil,
-                   let grid = await BoundedImageCache.decodeOffMain(data: raw, maxPixelSize: 360) {
-                    cache.storeGrid(grid, for: key)
-                }
-            } else {
-                if let grid = await BoundedImageCache.decodeOffMain(data: raw, maxPixelSize: 360) {
-                    cache.storeGrid(grid, for: key)
+            guard !raw.isEmpty, !Task.isCancelled else { return nil }
+            if let thumbDiskKey {
+                Task.detached(priority: .utility) {
+                    await ThumbnailDiskCache.shared.store(raw, diskKey: thumbDiskKey)
                 }
             }
-            cacheRevision &+= 1
+            if let grid = await BoundedImageCache.decodeOffMain(data: raw, maxPixelSize: 360) {
+                cache.storeGrid(grid, for: memKey)
+                return grid
+            }
         } catch is CancellationError {
             // Normal when cell scrolls offscreen
         } catch {
-            print("[SonyFastConnect][Preview] \(item.displayFileName) failed: \(error.localizedDescription)")
+            print("[SonyFastConnect][Thumb] \(item.displayFileName) failed: \(error.localizedDescription)")
         }
+        return nil
+    }
+
+    /// Full-screen screennail loader (`fullScreen` or `prefetch` lane):
+    /// RAM cache -> Disk `.screen` cache -> `fetchScreennail` (1620px + off-main EXIF),
+    /// deduplicated per `memKey` so adjacent page mount & prefetch never double-fetch.
+    @MainActor
+    private func loadFullPreview(for item: CameraMediaItem, priority: CameraPreviewScheduler.Priority) async -> UIImage? {
+        let memKey = ThumbnailCacheKey.memoryKey(for: item)
+        if let cached = cache.fullImage(for: memKey) {
+            return cached
+        }
+        if let existing = inFlightFullLoads[memKey] {
+            return await existing.value
+        }
+
+        let task = Task<UIImage?, Never> { @MainActor in
+            defer { inFlightFullLoads.removeValue(forKey: memKey) }
+
+            let screenDiskKey = ThumbnailCacheKey.diskKey(for: item, tier: .screen)
+            if let screenDiskKey, let diskData = await ThumbnailDiskCache.shared.load(diskKey: screenDiskKey) {
+                let (full, exif) = await Self.decodeFullAndEXIFOffMain(data: diskData, needEXIF: exifByKey[item.uniqueKey] == nil)
+                if let exif {
+                    exifByKey[item.uniqueKey] = exif
+                } else if !item.isVideo && exifByKey[item.uniqueKey] == nil {
+                    noEXIFKeys.insert(item.uniqueKey)
+                }
+                if let full {
+                    cache.storeFull(full, for: memKey)
+                    return full
+                }
+            }
+
+            guard downloadingItemKey == nil,
+                  !batchManager.isRunning,
+                  let client else {
+                return cache.gridImage(for: memKey)
+            }
+
+            do {
+                let raw = try await previewScheduler.run(priority: priority) {
+                    try await client.fetchScreennail(item: item)
+                }
+                guard !raw.isEmpty, !Task.isCancelled else { return nil }
+                if let screenDiskKey {
+                    Task.detached(priority: .utility) {
+                        await ThumbnailDiskCache.shared.store(raw, diskKey: screenDiskKey)
+                    }
+                }
+                let (full, exif) = await Self.decodeFullAndEXIFOffMain(data: raw, needEXIF: exifByKey[item.uniqueKey] == nil)
+                if let exif {
+                    exifByKey[item.uniqueKey] = exif
+                } else if !item.isVideo && exifByKey[item.uniqueKey] == nil {
+                    noEXIFKeys.insert(item.uniqueKey)
+                }
+                if let full {
+                    cache.storeFull(full, for: memKey)
+                    return full
+                }
+            } catch is CancellationError {
+                // Normal when swiping quickly
+            } catch {
+                print("[SonyFastConnect][Preview] \(item.displayFileName) failed: \(error.localizedDescription)")
+            }
+            return cache.gridImage(for: memKey)
+        }
+        inFlightFullLoads[memKey] = task
+        return await task.value
+    }
+
+    private nonisolated static func decodeFullAndEXIFOffMain(
+        data: Data,
+        needEXIF: Bool
+    ) async -> (UIImage?, PhotoEXIFInfo?) {
+        await Task.detached(priority: .userInitiated) {
+            let image = BoundedImageCache.downsample(data: data, maxPixelSize: 1620)
+            let exif = needEXIF ? ImageIOEXIFReader.extract(from: data) : nil
+            return (image, exif)
+        }.value
     }
 
     @MainActor
@@ -900,6 +977,7 @@ struct PhotoGalleryView: View {
             if index == nil {
                 index = await PhotoLibraryImporter.buildIndex()
                 libraryIndex = index
+                libraryIndexVersion &+= 1
             }
             if index?.contains(item) == true {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -944,17 +1022,128 @@ struct PhotoGalleryView: View {
     }
 }
 
+/// Isolated grid cell: manages its own thumbnail & loading state so loading one image
+/// never invalidates `PhotoGalleryView` or sibling cells in the `LazyVGrid`.
+private struct ThumbnailCellView: View {
+    let item: CameraMediaItem
+    let isSelecting: Bool
+    let isPicked: Bool
+    let isImported: Bool
+    let isDownloading: Bool
+    let isTransferIdle: Bool
+    let loadGridImage: () async -> UIImage?
+
+    @State private var image: UIImage?
+    @State private var isLoading: Bool = false
+
+    init(
+        item: CameraMediaItem,
+        initialImage: UIImage?,
+        isSelecting: Bool,
+        isPicked: Bool,
+        isImported: Bool,
+        isDownloading: Bool,
+        isTransferIdle: Bool,
+        loadGridImage: @escaping () async -> UIImage?
+    ) {
+        self.item = item
+        self._image = State(initialValue: initialImage)
+        self.isSelecting = isSelecting
+        self.isPicked = isPicked
+        self.isImported = isImported
+        self.isDownloading = isDownloading
+        self.isTransferIdle = isTransferIdle
+        self.loadGridImage = loadGridImage
+    }
+
+    var body: some View {
+        let memKey = ThumbnailCacheKey.memoryKey(for: item)
+        ZStack {
+            Rectangle()
+                .fill(Color.secondary.opacity(0.15))
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    if let img = image {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                    } else if isLoading {
+                        ProgressView().scaleEffect(0.75)
+                    } else {
+                        Image(systemName: "photo").foregroundStyle(.secondary.opacity(0.5))
+                    }
+                }
+                .clipped()
+
+            VStack {
+                HStack {
+                    if isSelecting {
+                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isPicked ? .blue : .white)
+                            .shadow(radius: 2)
+                            .padding(4)
+                    } else if isImported {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                            .background(Circle().fill(.white).padding(1))
+                            .padding(4)
+                    }
+                    Spacer()
+                }
+                Spacer()
+                HStack {
+                    Spacer()
+                    Text(item.fileExtension.uppercased())
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(item.isJPEG ? Color.blue.opacity(0.85) : Color.black.opacity(0.65))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .padding(4)
+                }
+            }
+
+            if isPicked && isSelecting {
+                RoundedRectangle(cornerRadius: 3)
+                    .stroke(Color.blue, lineWidth: 3)
+            }
+
+            if isDownloading {
+                Color.black.opacity(0.45)
+                ProgressView().tint(.white)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 3))
+        .onChange(of: memKey) { _ in
+            image = nil
+        }
+        .task(id: isTransferIdle ? memKey : "busy-\(memKey)") {
+            guard image == nil else { return }
+            isLoading = true
+            let loaded = await loadGridImage()
+            if !Task.isCancelled, let loaded {
+                image = loaded
+            }
+            isLoading = false
+        }
+    }
+}
+
 private struct SwipePhotoViewer: View {
     let items: [CameraMediaItem]
     @State private var currentIndex: Int
     @State private var showEXIFDetail: Bool = false
+    @State private var prefetchTask: Task<Void, Never>?
     let cache: BoundedImageCache
-    let cacheRevision: Int
     let exifByKey: [String: PhotoEXIFInfo]
+    let noEXIFKeys: Set<String>
     let downloadingItemKey: String?
     let toastMessage: String?
     @ObservedObject var importedStore: ImportedIndexStore
-    let onLoadPreview: (CameraMediaItem) async -> Void
+    let onLoadFullPreview: (CameraMediaItem, CameraPreviewScheduler.Priority) async -> UIImage?
     let onDownload: (CameraMediaItem) async -> Void
     let onOpenColorEditor: (CameraMediaItem) -> Void
     let onClose: () -> Void
@@ -963,12 +1152,12 @@ private struct SwipePhotoViewer: View {
         items: [CameraMediaItem],
         initialIndex: Int,
         cache: BoundedImageCache,
-        cacheRevision: Int,
         exifByKey: [String: PhotoEXIFInfo],
+        noEXIFKeys: Set<String>,
         downloadingItemKey: String?,
         toastMessage: String?,
         importedStore: ImportedIndexStore,
-        onLoadPreview: @escaping (CameraMediaItem) async -> Void,
+        onLoadFullPreview: @escaping (CameraMediaItem, CameraPreviewScheduler.Priority) async -> UIImage?,
         onDownload: @escaping (CameraMediaItem) async -> Void,
         onOpenColorEditor: @escaping (CameraMediaItem) -> Void,
         onClose: @escaping () -> Void
@@ -976,12 +1165,12 @@ private struct SwipePhotoViewer: View {
         self.items = items
         self._currentIndex = State(initialValue: initialIndex)
         self.cache = cache
-        self.cacheRevision = cacheRevision
         self.exifByKey = exifByKey
+        self.noEXIFKeys = noEXIFKeys
         self.downloadingItemKey = downloadingItemKey
         self.toastMessage = toastMessage
         self.importedStore = importedStore
-        self.onLoadPreview = onLoadPreview
+        self.onLoadFullPreview = onLoadFullPreview
         self.onDownload = onDownload
         self.onOpenColorEditor = onOpenColorEditor
         self.onClose = onClose
@@ -998,25 +1187,32 @@ private struct SwipePhotoViewer: View {
 
             TabView(selection: $currentIndex) {
                 ForEach(Array(items.enumerated()), id: \.element.uniqueKey) { index, item in
+                    let memKey = ThumbnailCacheKey.memoryKey(for: item)
                     ZoomablePhotoPage(
                         item: item,
-                        image: cache.fullImage(for: item.uniqueKey) ?? cache.gridImage(for: item.uniqueKey),
-                        revision: cacheRevision
+                        initialImage: cache.fullImage(for: memKey) ?? cache.gridImage(for: memKey),
+                        loadFullImage: {
+                            let prio: CameraPreviewScheduler.Priority = (index == currentIndex) ? .fullScreen : .prefetch
+                            return await onLoadFullPreview(item, prio)
+                        }
                     )
                     .tag(index)
-                    .task(id: item.uniqueKey) {
-                        await onLoadPreview(item)
-                    }
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .onChange(of: currentIndex) { newIndex in
-                let targets = [newIndex, newIndex + 1, newIndex - 1].filter { items.indices.contains($0) }
-                Task {
-                    for idx in targets {
-                        await onLoadPreview(items[idx])
+                prefetchTask?.cancel()
+                let neighbors = [newIndex + 1, newIndex - 1].filter { items.indices.contains($0) }
+                prefetchTask = Task {
+                    for idx in neighbors {
+                        if Task.isCancelled { break }
+                        _ = await onLoadFullPreview(items[idx], .prefetch)
                     }
                 }
+            }
+            .onDisappear {
+                prefetchTask?.cancel()
+                prefetchTask = nil
             }
 
             VStack {
@@ -1084,7 +1280,7 @@ private struct SwipePhotoViewer: View {
                                 .background(.white.opacity(0.10))
                                 .clipShape(Capsule())
                             }
-                        } else if !item.isVideo && cache.fullImage(for: item.uniqueKey) != nil {
+                        } else if !item.isVideo && noEXIFKeys.contains(item.uniqueKey) {
                             Text("EXIF 暂不可用（预览图未含参数，下载原图后显示）")
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.5))
@@ -1140,13 +1336,23 @@ private struct SwipePhotoViewer: View {
 
 private struct ZoomablePhotoPage: View {
     let item: CameraMediaItem
-    let image: UIImage?
-    let revision: Int
+    let loadFullImage: () async -> UIImage?
+    @State private var image: UIImage?
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
 
+    init(
+        item: CameraMediaItem,
+        initialImage: UIImage?,
+        loadFullImage: @escaping () async -> UIImage?
+    ) {
+        self.item = item
+        self._image = State(initialValue: initialImage)
+        self.loadFullImage = loadFullImage
+    }
+
     var body: some View {
-        let _ = revision
+        let memKey = ThumbnailCacheKey.memoryKey(for: item)
         ZStack {
             if let image {
                 Image(uiImage: image)
@@ -1178,6 +1384,14 @@ private struct ZoomablePhotoPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: memKey) { _ in
+            image = nil
+        }
+        .task(id: memKey) {
+            if let loaded = await loadFullImage(), !Task.isCancelled {
+                image = loaded
+            }
+        }
     }
 }
 

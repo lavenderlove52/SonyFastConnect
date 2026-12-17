@@ -91,11 +91,27 @@ struct TransferQueueItem: Identifiable, Equatable {
 final class BatchTransferManager: ObservableObject {
     @Published private(set) var queue: [TransferQueueItem] = []
     @Published private(set) var isRunning: Bool = false
+    @Published private(set) var isPausedForLiveView: Bool = false
     @Published private(set) var currentFileName: String = ""
     @Published private(set) var statusBanner: String = ""
 
+    /// When true (e.g. user is editing in P图), background transfer runs at `.utility` priority
+    /// so hashing and Photos library writes never stutter editing interactions.
+    var lowPriorityMode: Bool = false
+
+    private struct PausedBatchContext {
+        let client: any SonyCameraClient
+        let indexStore: ImportedIndexStore
+        let skipAlreadyImported: Bool
+        let checkLibraryDedup: Bool
+        var libraryIndex: PhotoLibraryIndex?
+        let gpsLocationProvider: () -> CLLocation?
+    }
+
     private var runTask: Task<Void, Never>?
     private var batchID = UUID()
+    private var activeContext: PausedBatchContext?
+    private var savedInBatchKeys: Set<String> = []
 
     var completedCount: Int {
         queue.filter {
@@ -208,9 +224,10 @@ final class BatchTransferManager: ObservableObject {
         skipAlreadyImported: Bool,
         gpsLocationProvider: @escaping () -> CLLocation?
     ) {
-        guard !isRunning, !items.isEmpty else { return }
+        guard !isRunning, !isPausedForLiveView, !items.isEmpty else { return }
         Self.pruneStalePartials()
         batchID = UUID()
+        savedInBatchKeys.removeAll()
 
         queue = items.map { TransferQueueItem(media: $0, state: .pending) }
         executeQueue(
@@ -218,6 +235,7 @@ final class BatchTransferManager: ObservableObject {
             indexStore: indexStore,
             skipAlreadyImported: skipAlreadyImported,
             checkLibraryDedup: true,
+            precomputedLibraryIndex: nil,
             gpsLocationProvider: gpsLocationProvider
         )
     }
@@ -227,7 +245,7 @@ final class BatchTransferManager: ObservableObject {
         indexStore: ImportedIndexStore,
         gpsLocationProvider: @escaping () -> CLLocation?
     ) {
-        guard !isRunning else { return }
+        guard !isRunning, !isPausedForLiveView else { return }
         batchID = UUID()
         var hasRetry = false
         for idx in queue.indices {
@@ -242,6 +260,7 @@ final class BatchTransferManager: ObservableObject {
             indexStore: indexStore,
             skipAlreadyImported: false,
             checkLibraryDedup: false,
+            precomputedLibraryIndex: nil,
             gpsLocationProvider: gpsLocationProvider
         )
     }
@@ -256,13 +275,52 @@ final class BatchTransferManager: ObservableObject {
         runTask?.cancel()
         runTask = nil
         isRunning = false
+        isPausedForLiveView = false
+        activeContext = nil
+        savedInBatchKeys.removeAll()
         currentFileName = ""
         statusBanner = "已取消批量传输"
     }
 
+    /// Option A concurrency: gracefully pauses the active batch at the current 4 MiB chunk boundary
+    /// when Remote Control LiveView starts, preserving `.part` files for zero-loss resumption.
+    func pauseForLiveView() {
+        guard isRunning, !isPausedForLiveView else { return }
+        if let idx = queue.firstIndex(where: { $0.state == .downloading }) {
+            queue[idx].state = .pending
+        }
+        batchID = UUID()
+        runTask?.cancel()
+        runTask = nil
+        isRunning = false
+        isPausedForLiveView = true
+        statusBanner = "已为遥控取景暂停传图（\(completedCount)/\(queue.count)），离开取景后自动续传"
+    }
+
+    /// Resumes a batch previously paused for LiveView from its on-disk `.part` byte offset.
+    func resumeIfPausedForLiveView() {
+        guard isPausedForLiveView, !isRunning else { return }
+        isPausedForLiveView = false
+        guard let ctx = activeContext, queue.contains(where: { $0.state == .pending }) else {
+            activeContext = nil
+            return
+        }
+        batchID = UUID()
+        executeQueue(
+            client: ctx.client,
+            indexStore: ctx.indexStore,
+            skipAlreadyImported: ctx.skipAlreadyImported,
+            checkLibraryDedup: ctx.checkLibraryDedup,
+            precomputedLibraryIndex: ctx.libraryIndex,
+            gpsLocationProvider: ctx.gpsLocationProvider
+        )
+    }
+
     func clearFinished() {
-        guard !isRunning else { return }
+        guard !isRunning, !isPausedForLiveView else { return }
         queue.removeAll()
+        activeContext = nil
+        savedInBatchKeys.removeAll()
         statusBanner = ""
     }
 
@@ -271,28 +329,54 @@ final class BatchTransferManager: ObservableObject {
         indexStore: ImportedIndexStore,
         skipAlreadyImported: Bool,
         checkLibraryDedup: Bool,
+        precomputedLibraryIndex: PhotoLibraryIndex?,
         gpsLocationProvider: @escaping () -> CLLocation?
     ) {
         isRunning = true
+        isPausedForLiveView = false
+        activeContext = PausedBatchContext(
+            client: client,
+            indexStore: indexStore,
+            skipAlreadyImported: skipAlreadyImported,
+            checkLibraryDedup: checkLibraryDedup,
+            libraryIndex: precomputedLibraryIndex,
+            gpsLocationProvider: gpsLocationProvider
+        )
         statusBanner = "正在请求相册写入权限..."
         let myBatch = batchID
 
-        runTask = Task {
-            let access = await PhotoLibraryImporter.requestAccess()
-            guard access.canWriteLibrary else {
-                if myBatch == batchID {
-                    statusBanner = "未授予相册添加权限，请在 iOS 设置中开启"
+        runTask = Task(priority: lowPriorityMode ? .utility : .userInitiated) {
+            defer {
+                if myBatch == batchID && !isPausedForLiveView {
                     isRunning = false
+                    activeContext = nil
+                    currentFileName = ""
+                }
+            }
+
+            guard await client.isSessionAlive() else {
+                if myBatch == batchID {
+                    statusBanner = "相机连接已断开，传输已停止"
                 }
                 return
             }
             guard myBatch == batchID else { return }
 
-            var libraryIndex: PhotoLibraryIndex?
-            if checkLibraryDedup && access.canReadLibrary {
+            let access = await PhotoLibraryImporter.requestAccess()
+            guard access.canWriteLibrary else {
+                if myBatch == batchID {
+                    statusBanner = "未授予相册添加权限，请在 iOS 设置中开启"
+                }
+                return
+            }
+            guard myBatch == batchID else { return }
+
+            var libraryIndex = precomputedLibraryIndex
+            if libraryIndex == nil && checkLibraryDedup && access.canReadLibrary {
                 statusBanner = "正在检查照片库中已存在的文件..."
                 libraryIndex = await PhotoLibraryImporter.buildIndex(for: queue.map(\.media))
                 guard myBatch == batchID else { return }
+                activeContext?.libraryIndex = libraryIndex
             }
 
             // Disk space pre-check AFTER library dedupe so already-imported items don't falsely block the batch.
@@ -345,6 +429,10 @@ final class BatchTransferManager: ObservableObject {
                 guard case .pending = queue[idx].state else { continue }
 
                 let item = queue[idx].media
+                if savedInBatchKeys.contains(item.uniqueKey) {
+                    queue[idx].state = .done
+                    continue
+                }
                 if skipAlreadyImported && indexStore.isImported(item) {
                     queue[idx].state = .skipped
                     skippedCount += 1
@@ -416,6 +504,7 @@ final class BatchTransferManager: ObservableObject {
                     // The save already landed in Photos; record it immediately, and only delete `.part`
                     // if this batch still owns it (prevents deleting a restarted batch's active `.part`).
                     indexStore.markImported(item)
+                    savedInBatchKeys.insert(item.uniqueKey)
                     if myBatch == batchID {
                         try? FileManager.default.removeItem(at: partialURL)
                     }
@@ -442,6 +531,7 @@ final class BatchTransferManager: ObservableObject {
             guard myBatch == batchID else { return }
             currentFileName = ""
             isRunning = false
+            activeContext = nil
             if !Task.isCancelled {
                 var parts: [String] = []
                 if savedCount > 0 { parts.append("成功 \(savedCount) 张") }
