@@ -12,6 +12,8 @@ enum AppPrefs {
     static let directShutterWithoutConfirm = "sfc.pref.directShutter"
     static let thermalSaverMode = "sfc.pref.thermalSaverMode"
     static let autoPauseLiveViewOnIdle = "sfc.pref.autoPauseLiveViewOnIdle"
+    static let liveViewMaxFPS = "sfc.pref.liveViewMaxFPS"
+    static let liveViewFPSOptions = [10, 15, 20, 25, 30]
 }
 
 /// Productized iOS root container: Smart 1-Tap Connect, Pro Monitor Remote, and Native-style Photo Gallery.
@@ -23,6 +25,7 @@ public struct ContentView: View {
     @AppStorage(AppPrefs.directShutterWithoutConfirm) private var directShutter: Bool = true
     @AppStorage(AppPrefs.thermalSaverMode) private var thermalSaverMode: Bool = false
     @AppStorage(AppPrefs.autoPauseLiveViewOnIdle) private var autoPauseLiveViewOnIdle: Bool = true
+    @AppStorage(AppPrefs.liveViewMaxFPS) private var liveViewMaxFPS: Int = 30
     @State private var sshPassword: String = KeychainPasswordStore.load() ?? ""
 
     @State private var selectedTab: Int = 0
@@ -39,6 +42,11 @@ public struct ContentView: View {
     @State private var activeClient: (any SonyCameraClient)?
     @State private var mediaItems: [CameraMediaItem] = []
     @State private var selectedSlotFilter: Int = 1
+
+    #if canImport(UIKit)
+    @StateObject private var batchManager = BatchTransferManager()
+    @State private var galleryImageCache = BoundedImageCache()
+    #endif
 
     // Sheets & Discovery
     @State private var showSettingsSheet: Bool = false
@@ -85,7 +93,8 @@ public struct ContentView: View {
                 autoStartLiveView: autoStartLiveView,
                 directShutter: directShutter,
                 isActiveTab: selectedTab == 1,
-                statusText: $statusText
+                statusText: $statusText,
+                batchManager: batchManager
             )
             .tabItem {
                 Label("遥控", systemImage: "camera.viewfinder")
@@ -95,7 +104,10 @@ public struct ContentView: View {
             PhotoGalleryView(
                 client: activeClient,
                 mediaItems: $mediaItems,
-                selectedSlotFilter: $selectedSlotFilter
+                selectedSlotFilter: $selectedSlotFilter,
+                batchManager: batchManager,
+                cache: galleryImageCache,
+                isGalleryActive: selectedTab == 2
             )
             .tabItem {
                 Label("相册", systemImage: "photo.on.rectangle.angled")
@@ -106,14 +118,29 @@ public struct ContentView: View {
                 isCameraConnected: activeClient != nil,
                 onDisconnectCamera: {
                     Task { await disconnectCamera() }
-                }
+                },
+                batchManager: batchManager,
+                onEnterHeavyEditor: { galleryImageCache.clearFull() }
             )
-                .tabItem {
-                    Label("P图", systemImage: "slider.horizontal.3")
-                }
-                .tag(3)
+            .tabItem {
+                Label("P图", systemImage: "slider.horizontal.3")
+            }
+            .tag(3)
             #endif
         }
+        #if canImport(UIKit)
+        .onChange(of: selectedTab) { newTab in
+            // In P图 tab, keep transfer running at `.utility` priority and release full-res gallery RAM.
+            batchManager.lowPriorityMode = (newTab == 3)
+            if newTab == 3 {
+                galleryImageCache.clearFull()
+            }
+            // Leaving Remote Control immediately resumes any batch transfer paused for LiveView.
+            if newTab != 1 {
+                batchManager.resumeIfPausedForLiveView()
+            }
+        }
+        #endif
         .overlay(alignment: .top) {
             if connectionLost && activeClient == nil {
                 reconnectBanner
@@ -191,6 +218,9 @@ public struct ContentView: View {
     @MainActor
     private func handleConnectionLost() async {
         guard let client = activeClient else { return }
+        #if canImport(UIKit)
+        batchManager.cancel()
+        #endif
         await client.disconnect()
         activeClient = nil
         deviceSummary = nil
@@ -508,6 +538,11 @@ public struct ContentView: View {
                 Section("拍摄与取景习惯") {
                     Toggle("进入遥控页自动开启取景", isOn: $autoStartLiveView)
                     Toggle("点击快门直接拍摄（免弹窗确认）", isOn: $directShutter)
+                    Picker("取景帧率上限", selection: $liveViewMaxFPS) {
+                        ForEach(AppPrefs.liveViewFPSOptions, id: \.self) { fps in
+                            Text("\(fps) fps").tag(fps)
+                        }
+                    }
                     Toggle(isOn: $autoPauseLiveViewOnIdle) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("遥控无操作自动休眠取景（60秒）")
@@ -579,6 +614,9 @@ public struct ContentView: View {
         }
 
         if let existing = activeClient {
+            #if canImport(UIKit)
+            batchManager.cancel()
+            #endif
             await existing.disconnect()
             activeClient = nil
         }
@@ -703,6 +741,9 @@ public struct ContentView: View {
     private func disconnectCamera() async {
         isBusy = true
         defer { isBusy = false }
+        #if canImport(UIKit)
+        batchManager.cancel()
+        #endif
         if let client = activeClient {
             await client.disconnect()
         }

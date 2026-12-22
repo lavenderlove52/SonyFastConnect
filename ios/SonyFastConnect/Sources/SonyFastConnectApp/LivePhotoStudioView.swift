@@ -43,16 +43,29 @@ private struct PickedMovieFile: Transferable {
 /// Supports trimming 1.5s-5.0s clips, 1-up or 3-panel horizontal-to-vertical cinema stack,
 /// persistent `.cube` LUT library + Sony S-Log3 restore, and phone-resolution output.
 struct LivePhotoStudioView: View {
+    let lockLayoutMode: Bool
     let onClose: () -> Void
 
     @State private var exporter = LivePhotoExporter()
     @ObservedObject private var lutStore = LUTLibraryStore.shared
 
-    @State private var layoutMode: LivePhotoLayoutMode = .threePanelVertical
-    @State private var borderStyle: LivePhotoBorderStyle = .cinemaBlack
-    @State private var resolutionPreset: LivePhotoResolutionPreset = .phoneNative
+    @State private var layoutMode: LivePhotoLayoutMode
+    @State private var borderStyle: LivePhotoBorderStyle
+    @State private var resolutionPreset: LivePhotoResolutionPreset
     @State private var durationSeconds: Double = 3.0
     @State private var coverRatio: Double = 0.5
+
+    init(
+        initialMode: LivePhotoLayoutMode = .threePanelVertical,
+        lockLayoutMode: Bool = false,
+        onClose: @escaping () -> Void
+    ) {
+        self.lockLayoutMode = lockLayoutMode
+        self.onClose = onClose
+        _layoutMode = State(initialValue: initialMode)
+        _borderStyle = State(initialValue: initialMode == .single ? .borderless : .cinemaBlack)
+        _resolutionPreset = State(initialValue: initialMode == .single ? .original : .phoneNative)
+    }
 
     @State private var slots: [VideoClipSlot] = [
         VideoClipSlot(id: 0, title: "上格视频"),
@@ -111,7 +124,12 @@ struct LivePhotoStudioView: View {
                 pickerItem = nil
             }
         }
-        .onChange(of: layoutMode) { _ in schedulePreview() }
+        .onChange(of: layoutMode) { newMode in
+            if newMode == .threePanelVertical && resolutionPreset == .original {
+                resolutionPreset = .phoneNative
+            }
+            schedulePreview()
+        }
         .onChange(of: borderStyle) { _ in schedulePreview() }
         .onChange(of: resolutionPreset) { _ in schedulePreview() }
         .onChange(of: durationSeconds) { newDuration in
@@ -197,7 +215,7 @@ struct LivePhotoStudioView: View {
             .buttonStyle(AppleCircleIconStyle())
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("视频转 Live 实况图")
+                Text(layoutMode == .single ? "单视频转 Live 实况图" : "三格视频合 Live 实况图")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                 Text("\(Int(currentOutputSize.width))×\(Int(currentOutputSize.height)) • \(String(format: "%.1fs", durationSeconds)) • \(selectedLook.displayName)")
@@ -374,24 +392,26 @@ struct LivePhotoStudioView: View {
     private var clipsPanel: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 10) {
-                // Layout quick toggle
-                HStack(spacing: 8) {
-                    ForEach(LivePhotoLayoutMode.allCases) { mode in
-                        Button {
-                            layoutMode = mode
-                            if mode == .single { activeSlotIndex = 0 }
-                        } label: {
-                            Text(mode.rawValue)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(layoutMode == mode ? .black : .white.opacity(0.88))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(layoutMode == mode ? Color.white : AppleTheme.studioChip)
-                                .clipShape(Capsule())
+                // Layout quick toggle (hidden when opened in dedicated single-video mode)
+                if !lockLayoutMode {
+                    HStack(spacing: 8) {
+                        ForEach(LivePhotoLayoutMode.allCases) { mode in
+                            Button {
+                                layoutMode = mode
+                                if mode == .single { activeSlotIndex = 0 }
+                            } label: {
+                                Text(mode.rawValue)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(layoutMode == mode ? .black : .white.opacity(0.88))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(layoutMode == mode ? Color.white : AppleTheme.studioChip)
+                                    .clipShape(Capsule())
+                            }
                         }
                     }
+                    .padding(.horizontal, 14)
                 }
-                .padding(.horizontal, 14)
 
                 // Slot selector (for 3-panel vertical mode)
                 if layoutMode == .threePanelVertical {
@@ -616,16 +636,18 @@ struct LivePhotoStudioView: View {
                         .padding(.horizontal, 14)
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        let sourceAspect = slots.first(where: { $0.url != nil })?.naturalAspect ?? (16.0 / 9.0)
                         ForEach(LivePhotoResolutionPreset.allCases) { preset in
                             let disabled = (layoutMode == .threePanelVertical && preset == .original)
                             let selected = resolutionPreset == preset
+                            let resolved = preset.resolvedPixelSize(sourceAspect: sourceAspect)
                             Button {
                                 resolutionPreset = preset
                             } label: {
                                 VStack(spacing: 2) {
                                     Text(preset.rawValue)
                                         .font(.caption.weight(.semibold))
-                                    Text(preset.subtitle)
+                                    Text("\(Int(resolved.width))×\(Int(resolved.height))")
                                         .font(.system(size: 10, design: .monospaced))
                                         .opacity(0.75)
                                 }

@@ -12,10 +12,13 @@ import CoreLocation
 struct RAWStudioTabView: View {
     var isCameraConnected: Bool = false
     var onDisconnectCamera: (() -> Void)? = nil
+    @ObservedObject var batchManager: BatchTransferManager
+    var onEnterHeavyEditor: () -> Void = {}
 
     @State private var selectedPickerItem: PhotosPickerItem?
     @State private var activeEditorSource: RAWEditorSource?
     @State private var showCanvasStudio: Bool = false
+    @State private var showSingleLivePhotoStudio: Bool = false
     @State private var showLivePhotoStudio: Bool = false
     @State private var showLUTManager: Bool = false
     @State private var showFilesImporter: Bool = false
@@ -35,6 +38,27 @@ struct RAWStudioTabView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
+                    if batchManager.isRunning {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("后台正在传输相机原图（\(batchManager.completedCount)/\(batchManager.queue.count)）")
+                                    .font(.caption.weight(.semibold))
+                                if !batchManager.currentFileName.isEmpty {
+                                    Text(batchManager.currentFileName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(12)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+
                     heroCard
                     creativeToolsGrid
                     lutLibraryRow
@@ -100,20 +124,39 @@ struct RAWStudioTabView: View {
                     gpsLocation: writePhoneGPS ? locationProvider.latestLocation : nil,
                     onClose: { activeEditorSource = nil }
                 )
+                .onAppear { onEnterHeavyEditor() }
                 .darkPresentationBackground()
                 .preferredColorScheme(.dark)
             }
             .fullScreenCover(isPresented: $showCanvasStudio) {
                 CanvasStudioView(onClose: { showCanvasStudio = false })
+                    .onAppear { onEnterHeavyEditor() }
                     .darkPresentationBackground()
                     .preferredColorScheme(.dark)
+            }
+            .fullScreenCover(isPresented: $showSingleLivePhotoStudio, onDismiss: {
+                lutStore.reload()
+            }) {
+                LivePhotoStudioView(
+                    initialMode: .single,
+                    lockLayoutMode: true,
+                    onClose: { showSingleLivePhotoStudio = false }
+                )
+                .onAppear { onEnterHeavyEditor() }
+                .darkPresentationBackground()
+                .preferredColorScheme(.dark)
             }
             .fullScreenCover(isPresented: $showLivePhotoStudio, onDismiss: {
                 lutStore.reload()
             }) {
-                LivePhotoStudioView(onClose: { showLivePhotoStudio = false })
-                    .darkPresentationBackground()
-                    .preferredColorScheme(.dark)
+                LivePhotoStudioView(
+                    initialMode: .threePanelVertical,
+                    lockLayoutMode: false,
+                    onClose: { showLivePhotoStudio = false }
+                )
+                .onAppear { onEnterHeavyEditor() }
+                .darkPresentationBackground()
+                .preferredColorScheme(.dark)
             }
             .sheet(isPresented: $showLUTManager, onDismiss: {
                 lutStore.reload()
@@ -255,7 +298,7 @@ struct RAWStudioTabView: View {
 
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                showLivePhotoStudio = true
+                showSingleLivePhotoStudio = true
             } label: {
                 VStack(alignment: .leading, spacing: 10) {
                     ZStack {
@@ -267,10 +310,44 @@ struct RAWStudioTabView: View {
                             .foregroundStyle(.primary)
                     }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Live 实况图")
+                        Text("单视频 Live 图")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                        Text("视频剪辑 · 三格竖屏")
+                        Text("剪切 · 选封面 · LUT")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(AppleTheme.hairline, lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showLivePhotoStudio = true
+            } label: {
+                VStack(alignment: .leading, spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "rectangle.split.1x2")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("三格 Live 图")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("三横屏合竖屏实况")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)

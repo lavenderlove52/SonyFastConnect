@@ -463,18 +463,25 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
     }
 
     /// Fetches a compact thumbnail (type 1) via Sony 0x923E.
+    /// Falls back to type 2 screennail only if the camera refuses type 1 or returns empty data (e.g. HEIF/video).
     public func fetchThumbnail(item: CameraMediaItem) async throws -> Data {
-        try await fetchCompressedPreview(item: item, previewType: 1)
+        do {
+            let thumb = try await fetchCompressedPreview(item: item, previewType: 1)
+            if !thumb.isEmpty { return thumb }
+        } catch PTPIPError.responseError {
+            // Fall back to screennail if camera rejects previewType 1
+        }
+        return try await fetchCompressedPreview(item: item, previewType: 2)
     }
 
     /// Fetches a high-resolution screennail (type 2, ~1616x1080) via Sony 0x923E.
-    /// Falls back to type 1 thumbnail if the camera refuses type 2 for a given file.
+    /// Falls back to type 1 thumbnail only if the camera refuses type 2 for a given file.
     public func fetchScreennail(item: CameraMediaItem) async throws -> Data {
         do {
             let hd = try await fetchCompressedPreview(item: item, previewType: 2)
             if !hd.isEmpty { return hd }
-        } catch {
-            // Fall back to standard thumbnail
+        } catch PTPIPError.responseError {
+            // Fall back to standard thumbnail if camera rejects previewType 2
         }
         return try await fetchCompressedPreview(item: item, previewType: 1)
     }
