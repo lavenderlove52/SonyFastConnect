@@ -104,6 +104,11 @@ public actor AutoSonyCameraClient: SonyCameraClient {
         return try await backend.fetchProperties()
     }
 
+    public func videoPreviewStreamURL(item: CameraMediaItem) async -> URL? {
+        guard let backend else { return nil }
+        return await backend.videoPreviewStreamURL(item: item)
+    }
+
     public func setProperty(code: UInt16, dataType: UInt16, value: Int64) async throws {
         guard let backend else { throw PTPIPError.notConnected }
         try await backend.setProperty(code: code, dataType: dataType, value: value)

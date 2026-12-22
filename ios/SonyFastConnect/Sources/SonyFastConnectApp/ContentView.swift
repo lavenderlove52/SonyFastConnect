@@ -806,11 +806,12 @@ extension CameraMediaItem {
     }
 
     var isVideo: Bool {
-        fileExtension == "mp4" || fileExtension == "mov" || fileExtension == "m4v"
+        isVideoMedia
     }
 
     var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file)
+        guard sizeBytes > 0 else { return "大小未知" }
+        return ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file)
     }
 }
 

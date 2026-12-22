@@ -92,6 +92,15 @@ public struct CameraMediaItem: Sendable, Identifiable, Equatable {
         self.sizeBytes = sizeBytes
         self.createdAt = createdAt
     }
+
+    public static func isVideoPath(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return ext == "mp4" || ext == "mov" || ext == "m4v" || ext == "mts" || ext == "m2ts" || ext == "avi"
+    }
+
+    public var isVideoMedia: Bool {
+        Self.isVideoPath(cameraPath)
+    }
 }
 
 /// Abstraction for the mandatory SSH direct-tcpip tunnel on A7M5.
@@ -141,6 +150,9 @@ public protocol SonyCameraClient: Sendable {
     func downloadOriginal(item: CameraMediaItem, destinationURL: URL, resumeFromByteOffset: UInt64) async throws -> String
     func fetchThumbnail(item: CameraMediaItem) async throws -> Data
     func fetchScreennail(item: CameraMediaItem) async throws -> Data
+    /// Optional direct HTTP streaming URL (preferring low-res/proxy video stream) for in-place video preview.
+    /// Returns `nil` for PTP/IP backends that require downloading to a local file before playback.
+    func videoPreviewStreamURL(item: CameraMediaItem) async -> URL?
     func fetchProperties() async throws -> [UInt16: SonyDeviceProperty]
     func setProperty(code: UInt16, dataType: UInt16, value: Int64) async throws
     func openLiveViewStream() async throws -> SonyLiveViewStream
@@ -175,4 +187,5 @@ public extension SonyCameraClient {
     func cancelTouchTracking() async throws {}
     func beginContinuousShutter() async throws { try await triggerSingleShutter() }
     func endContinuousShutter() async throws {}
+    func videoPreviewStreamURL(item: CameraMediaItem) async -> URL? { nil }
 }

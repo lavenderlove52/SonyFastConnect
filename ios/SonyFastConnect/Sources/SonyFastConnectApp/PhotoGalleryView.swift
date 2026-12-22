@@ -1,7 +1,27 @@
 #if canImport(SwiftUI) && canImport(UIKit)
 import SwiftUI
 import UIKit
+import AVKit
+import AVFoundation
+import Combine
 import SonyProtocolCore
+
+private enum VideoPreviewSource {
+    case stream(URL, badge: String)
+    case localFile(URL, badge: String)
+
+    var url: URL {
+        switch self {
+        case .stream(let u, _), .localFile(let u, _): return u
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .stream(_, let b), .localFile(_, let b): return b
+        }
+    }
+}
 
 private enum MediaFormatFilter: Int, CaseIterable {
     case all = 0
@@ -544,6 +564,9 @@ struct PhotoGalleryView: View {
                         onLoadFullPreview: { item, priority in
                             await loadFullPreview(for: item, priority: priority)
                         },
+                        onResolveVideoPreview: { item in
+                            try await resolveVideoPreview(for: item, allItems: mediaItems)
+                        },
                         onDownload: { item in
                             await downloadAndSaveOriginal(item)
                         },
@@ -1083,6 +1106,79 @@ struct PhotoGalleryView: View {
             showToast("保存失败：\(error.localizedDescription)")
         }
     }
+
+    private func resolveVideoPreview(for item: CameraMediaItem, allItems: [CameraMediaItem]) async throws -> VideoPreviewSource {
+        guard let activeClient = client else { throw PTPIPError.notConnected }
+
+        // 1. α6400 / ScalarWebAPI / UPnP: direct low-res/proxy HTTP streaming URL
+        if let streamURL = await activeClient.videoPreviewStreamURL(item: item) {
+            return .stream(streamURL, badge: "低清流式播放")
+        }
+
+        // 2. A7M5 / PTP/IP: prefer a matching smaller Sony proxy MP4 (e.g. C0001S03.MP4) if present on card
+        let stem = (item.displayFileName as NSString).deletingPathExtension.uppercased()
+        let proxyItem: CameraMediaItem? = item.sizeBytes > 0 ? allItems.first { candidate in
+            guard candidate.uniqueKey != item.uniqueKey,
+                  candidate.slot == item.slot,
+                  candidate.isVideo,
+                  candidate.sizeBytes > 0,
+                  candidate.sizeBytes < item.sizeBytes else { return false }
+            let candidateStem = (candidate.displayFileName as NSString).deletingPathExtension.uppercased()
+            // Sony proxy naming: <stem>S03 (e.g. C0001 -> C0001S03), avoiding false matches like C001 -> C0010.
+            guard candidateStem.hasPrefix("\(stem)S") else { return false }
+            let suffix = candidateStem.dropFirst(stem.count + 1)
+            return !suffix.isEmpty && suffix.allSatisfy(\.isNumber)
+        } : nil
+        let target = proxyItem ?? item
+
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VideoPreviewCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        let safeName = "\(target.slot)_\(target.sizeBytes)_\(target.displayFileName)"
+        let cacheURL = cacheDir.appendingPathComponent(safeName)
+
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: cacheURL.path),
+           let fileSize = attrs[.size] as? UInt64,
+           fileSize > 0 {
+            return .localFile(cacheURL, badge: proxyItem != nil ? "代理缓存播放" : "缓存播放")
+        }
+
+        // Keep temporary video cache bounded (max 2 previous completed videos; never evict in-flight .part files)
+        if let existing = try? FileManager.default.contentsOfDirectory(
+            at: cacheDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: .skipsHiddenFiles
+        ) {
+            let completed = existing.filter { $0.pathExtension.lowercased() != "part" && $0 != cacheURL }
+            if completed.count >= 3 {
+                let sorted = completed.sorted { a, b in
+                    let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return da < db
+                }
+                for old in sorted.prefix(completed.count - 2) {
+                    try? FileManager.default.removeItem(at: old)
+                }
+            }
+        }
+
+        let partURL = cacheDir.appendingPathComponent("\(safeName).\(UUID().uuidString).part")
+        var moved = false
+        defer {
+            if !moved {
+                try? FileManager.default.removeItem(at: partURL)
+            }
+        }
+        _ = try await activeClient.downloadOriginal(item: target, destinationURL: partURL)
+        try Task.checkCancellation()
+        if FileManager.default.fileExists(atPath: cacheURL.path) {
+            try? FileManager.default.removeItem(at: cacheURL)
+        }
+        try FileManager.default.moveItem(at: partURL, to: cacheURL)
+        moved = true
+        return .localFile(cacheURL, badge: proxyItem != nil ? "代理视频播放" : "缓存播放")
+    }
 }
 
 /// Isolated grid cell: manages its own thumbnail & loading state so loading one image
@@ -1207,6 +1303,7 @@ private struct SwipePhotoViewer: View {
     let toastMessage: String?
     @ObservedObject var importedStore: ImportedIndexStore
     let onLoadFullPreview: (CameraMediaItem, CameraPreviewScheduler.Priority) async -> UIImage?
+    let onResolveVideoPreview: (CameraMediaItem) async throws -> VideoPreviewSource
     let onDownload: (CameraMediaItem) async -> Void
     let onOpenColorEditor: (CameraMediaItem) -> Void
     let onClose: () -> Void
@@ -1221,6 +1318,7 @@ private struct SwipePhotoViewer: View {
         toastMessage: String?,
         importedStore: ImportedIndexStore,
         onLoadFullPreview: @escaping (CameraMediaItem, CameraPreviewScheduler.Priority) async -> UIImage?,
+        onResolveVideoPreview: @escaping (CameraMediaItem) async throws -> VideoPreviewSource,
         onDownload: @escaping (CameraMediaItem) async -> Void,
         onOpenColorEditor: @escaping (CameraMediaItem) -> Void,
         onClose: @escaping () -> Void
@@ -1234,6 +1332,7 @@ private struct SwipePhotoViewer: View {
         self.toastMessage = toastMessage
         self.importedStore = importedStore
         self.onLoadFullPreview = onLoadFullPreview
+        self.onResolveVideoPreview = onResolveVideoPreview
         self.onDownload = onDownload
         self.onOpenColorEditor = onOpenColorEditor
         self.onClose = onClose
@@ -1249,15 +1348,32 @@ private struct SwipePhotoViewer: View {
             TabView(selection: $currentIndex) {
                 ForEach(Array(items.enumerated()), id: \.element.uniqueKey) { index, item in
                     let memKey = ThumbnailCacheKey.memoryKey(for: item)
-                    ZoomablePhotoPage(
-                        item: item,
-                        initialImage: cache.fullImage(for: memKey) ?? cache.gridImage(for: memKey),
-                        loadFullImage: {
-                            let prio: CameraPreviewScheduler.Priority = (index == currentIndex) ? .fullScreen : .prefetch
-                            return await onLoadFullPreview(item, prio)
-                        }
-                    )
-                    .tag(index)
+                    if item.isVideo {
+                        VideoPreviewPage(
+                            item: item,
+                            isCurrentPage: index == currentIndex,
+                            isExternalTransferActive: downloadingItemKey != nil,
+                            initialImage: cache.fullImage(for: memKey) ?? cache.gridImage(for: memKey),
+                            loadCoverImage: {
+                                let prio: CameraPreviewScheduler.Priority = (index == currentIndex) ? .fullScreen : .prefetch
+                                return await onLoadFullPreview(item, prio)
+                            },
+                            onResolveVideoPreview: {
+                                try await onResolveVideoPreview(item)
+                            }
+                        )
+                        .tag(index)
+                    } else {
+                        ZoomablePhotoPage(
+                            item: item,
+                            initialImage: cache.fullImage(for: memKey) ?? cache.gridImage(for: memKey),
+                            loadFullImage: {
+                                let prio: CameraPreviewScheduler.Priority = (index == currentIndex) ? .fullScreen : .prefetch
+                                return await onLoadFullPreview(item, prio)
+                            }
+                        )
+                        .tag(index)
+                    }
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
@@ -1354,17 +1470,19 @@ private struct SwipePhotoViewer: View {
                                 .multilineTextAlignment(.center)
                         }
                         HStack(spacing: 12) {
-                            Button {
-                                onOpenColorEditor(item)
-                            } label: {
-                                Label(
-                                    item.fileExtension == "arw" ? "ARW 调色" : "调色",
-                                    systemImage: "slider.horizontal.3"
-                                )
-                                .frame(maxWidth: .infinity)
+                            if !item.isVideo {
+                                Button {
+                                    onOpenColorEditor(item)
+                                } label: {
+                                    Label(
+                                        item.fileExtension == "arw" ? "ARW 调色" : "调色",
+                                        systemImage: "slider.horizontal.3"
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(AppleGlassPillStyle(highlighted: false))
+                                .disabled(downloadingItemKey != nil)
                             }
-                            .buttonStyle(AppleGlassPillStyle(highlighted: false))
-                            .disabled(downloadingItemKey != nil)
 
                             Button {
                                 Task { await onDownload(item) }
@@ -1678,6 +1796,221 @@ private struct DateJumpSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+private struct VideoPreviewPage: View {
+    let item: CameraMediaItem
+    let isCurrentPage: Bool
+    let isExternalTransferActive: Bool
+    let initialImage: UIImage?
+    let loadCoverImage: () async -> UIImage?
+    let onResolveVideoPreview: () async throws -> VideoPreviewSource
+
+    @State private var coverImage: UIImage?
+    @State private var player: AVPlayer?
+    @State private var activeBadge: String?
+    @State private var isPreparing: Bool = false
+    @State private var errorMessage: String?
+    @State private var prepareTask: Task<Void, Never>?
+    @State private var statusCancellable: AnyCancellable?
+
+    var body: some View {
+        ZStack {
+            Color.black
+
+            if let player {
+                VStack(spacing: 8) {
+                    if let activeBadge {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text(activeBadge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Button {
+                                stopPlayback()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                            .padding(.leading, 4)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.white.opacity(0.14))
+                        .clipShape(Capsule())
+                    }
+
+                    VideoPlayer(player: player)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(.top, 76)
+                .padding(.bottom, 104)
+            } else {
+                if let img = coverImage ?? initialImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "video.fill")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.white.opacity(0.45))
+                        Text(item.displayFileName)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                }
+
+                if isPreparing {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(1.2)
+                        Text("正在准备视频预览...")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                        Button("取消") {
+                            stopPlayback()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.18))
+                        .clipShape(Capsule())
+                    }
+                    .padding(20)
+                    .background(.black.opacity(0.72))
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                } else {
+                    VStack(spacing: 12) {
+                        Button {
+                            startPlayback()
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(.ultraThinMaterial)
+                                    .frame(width: 72, height: 72)
+                                    .overlay(
+                                        Circle().stroke(.white.opacity(0.35), lineWidth: 1)
+                                    )
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 28, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .offset(x: 2)
+                            }
+                        }
+                        .disabled(isExternalTransferActive)
+                        .opacity(isExternalTransferActive ? 0.45 : 1.0)
+
+                        Text(isExternalTransferActive ? "保存中，请稍候..." : "点击预览播放")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.55))
+                            .clipShape(Capsule())
+
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 6)
+                                .background(.black.opacity(0.7))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .padding(.horizontal, 24)
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: item.uniqueKey) {
+            if coverImage == nil {
+                coverImage = await loadCoverImage()
+            }
+        }
+        .onChange(of: isCurrentPage) { active in
+            if !active {
+                stopPlayback()
+            }
+        }
+        .onChange(of: isExternalTransferActive) { saving in
+            if saving {
+                stopPlayback()
+            }
+        }
+        .onDisappear {
+            stopPlayback()
+        }
+    }
+
+    private func startPlayback() {
+        guard isCurrentPage, !isExternalTransferActive else { return }
+        stopPlayback()
+        errorMessage = nil
+        isPreparing = true
+
+        prepareTask = Task { @MainActor in
+            do {
+                let source = try await onResolveVideoPreview()
+                guard !Task.isCancelled, isCurrentPage, !isExternalTransferActive else {
+                    isPreparing = false
+                    return
+                }
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                try? AVAudioSession.sharedInstance().setActive(true)
+                let playerItem = AVPlayerItem(url: source.url)
+                if case .stream = source {
+                    // Cap streaming bitrate so Wi-Fi playback starts fast and avoids stalling.
+                    playerItem.preferredPeakBitRate = 4_000_000
+                    playerItem.preferredForwardBufferDuration = 2.0
+                }
+                let newPlayer = AVPlayer(playerItem: playerItem)
+                newPlayer.automaticallyWaitsToMinimizeStalling = true
+
+                statusCancellable = playerItem.publisher(for: \.status)
+                    .receive(on: DispatchQueue.main)
+                    .sink { status in
+                        if status == .failed {
+                            let reason = playerItem.error?.localizedDescription ?? "当前视频编码不支持在线预览，请保存后播放"
+                            stopPlayback()
+                            errorMessage = "无法播放：\(reason)"
+                        }
+                    }
+
+                self.player = newPlayer
+                self.activeBadge = source.badge
+                self.isPreparing = false
+                newPlayer.play()
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isPreparing = false
+                self.errorMessage = "无法播放：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func stopPlayback() {
+        prepareTask?.cancel()
+        prepareTask = nil
+        statusCancellable?.cancel()
+        statusCancellable = nil
+        isPreparing = false
+        let hadPlayer = player != nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        activeBadge = nil
+        if hadPlayer {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 }
 #endif
