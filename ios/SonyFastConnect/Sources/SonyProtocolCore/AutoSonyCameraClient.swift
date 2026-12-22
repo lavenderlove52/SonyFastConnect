@@ -119,6 +119,16 @@ public actor AutoSonyCameraClient: SonyCameraClient {
         try await backend.triggerSingleShutter()
     }
 
+    public func beginContinuousShutter() async throws {
+        guard let backend else { throw PTPIPError.notConnected }
+        try await backend.beginContinuousShutter()
+    }
+
+    public func endContinuousShutter() async throws {
+        guard let backend else { throw PTPIPError.notConnected }
+        try await backend.endContinuousShutter()
+    }
+
     public func triggerAutofocus() async throws -> AutofocusResult {
         guard let backend else { throw PTPIPError.notConnected }
         return try await backend.triggerAutofocus()

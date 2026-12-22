@@ -95,16 +95,14 @@ struct LivePhotoStudioView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            previewCanvas
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
+        VStack(spacing: 0) {
             topBar
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            previewCanvas
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             bottomDeck
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onChange(of: pickerItem) { newItem in
             guard let newItem else { return }

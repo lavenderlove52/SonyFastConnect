@@ -137,6 +137,8 @@ public struct SonyDeviceProperty: Sendable, Equatable, Identifiable {
             case 0x0102: return "点: 中(M)"
             case 0x0103: return "点: 大(L)"
             case 0x0104: return "扩展点"
+            case 0x0105: return "点: 超小(XS)"
+            case 0x0106: return "点: XL"
             case 0x0201: return "跟踪: 广域"
             case 0x0202: return "跟踪: 区"
             case 0x0203: return "跟踪: 中间"
@@ -144,11 +146,14 @@ public struct SonyDeviceProperty: Sendable, Equatable, Identifiable {
             case 0x0205: return "跟踪: 点M"
             case 0x0206: return "跟踪: 点L"
             case 0x0207: return "跟踪: 扩展点"
+            case 0x0208: return "跟踪: 点XS"
+            case 0x0209: return "跟踪: 点XL"
             default:     return String(format: "区域 0x%04X", UInt16(truncatingIfNeeded: value))
             }
 
         case SonyPropertyCode.driveMode.rawValue:
-            switch UInt32(truncatingIfNeeded: value) {
+            let raw = UInt32(truncatingIfNeeded: value)
+            switch raw {
             case 0x0000_0001: return "单张拍摄"
             case 0x0001_0001: return "连拍: Hi+"
             case 0x0001_0002: return "连拍: Hi"
@@ -158,7 +163,23 @@ public struct SonyDeviceProperty: Sendable, Equatable, Identifiable {
             case 0x0000_8004: return "自拍 10s"
             case 0x0000_8005: return "自拍 2s"
             case 0x0000_8007: return "自拍 5s"
-            default:          return String(format: "过片 0x%X", UInt32(truncatingIfNeeded: value))
+            case 0x0000_8008: return "自拍连拍 10s(3张)"
+            case 0x0000_8009: return "自拍连拍 10s(5张)"
+            case 0x0000_800C: return "自拍连拍 2s(3张)"
+            case 0x0000_800D: return "自拍连拍 2s(5张)"
+            case 0x0000_800E: return "自拍连拍 5s(3张)"
+            case 0x0000_800F: return "自拍连拍 5s(5张)"
+            case 0x0000_8018: return "白平衡包围 Lo"
+            case 0x0000_8028: return "白平衡包围 Hi"
+            case 0x0000_8019: return "DRO 包围 Lo"
+            case 0x0000_8029: return "DRO 包围 Hi"
+            case 0x0000_801A: return "对焦包围"
+            default:
+                // Sony exposure bracketing codes live in 0x83xx / 0x84xx / 0x85xx ranges
+                if (raw & 0xFF00) == 0x8300 || (raw & 0xFF00) == 0x8400 || (raw & 0xFF00) == 0x8500 {
+                    return "包围曝光"
+                }
+                return String(format: "其他模式 0x%X", raw)
             }
 
         case SonyPropertyCode.focusIndication.rawValue:

@@ -10,16 +10,25 @@ final class PhoneLocationProvider: NSObject, ObservableObject, CLLocationManager
     @Published private(set) var authorizationStatus: CLAuthorizationStatus
 
     private let manager = CLLocationManager()
+    private var lastFixAt: Date = .distantPast
+    private let cacheFreshnessSeconds: TimeInterval = 180
 
     override init() {
         self.authorizationStatus = manager.authorizationStatus
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-        manager.distanceFilter = 25
+        manager.distanceFilter = 50
     }
 
+    /// On-demand GPS fetch: reuses a fresh fix (< 3 min) and shuts down the GPS radio immediately once locked.
     func startUpdating() {
+        if let loc = latestLocation,
+           loc.horizontalAccuracy > 0,
+           loc.horizontalAccuracy <= 100,
+           Date().timeIntervalSince(lastFixAt) < cacheFreshnessSeconds {
+            return
+        }
         switch manager.authorizationStatus {
         case .notDetermined:
             manager.requestWhenInUseAuthorization()
@@ -56,7 +65,7 @@ final class PhoneLocationProvider: NSObject, ObservableObject, CLLocationManager
         Task { @MainActor in
             self.authorizationStatus = status
             if status == .authorizedWhenInUse || status == .authorizedAlways {
-                manager.startUpdatingLocation()
+                self.startUpdating()
             }
         }
     }
@@ -65,6 +74,11 @@ final class PhoneLocationProvider: NSObject, ObservableObject, CLLocationManager
         guard let loc = locations.last else { return }
         Task { @MainActor in
             self.latestLocation = loc
+            self.lastFixAt = Date()
+            // Immediately power down GPS radio once we have an accurate fix to avoid continuous thermal drain.
+            if loc.horizontalAccuracy > 0 && loc.horizontalAccuracy <= 100 {
+                self.manager.stopUpdatingLocation()
+            }
         }
     }
 }

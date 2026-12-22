@@ -68,7 +68,11 @@ public struct NWByteStreamDialer: ByteStreamDialer {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw PTPIPError.malformedPayload("Invalid TCP port: \(port)")
         }
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        params.serviceClass = .interactiveVideo
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         let queue = DispatchQueue(label: "com.sonyfastconnect.ptpip.nw.\(port)")
         let gate = OneShotGate()
 

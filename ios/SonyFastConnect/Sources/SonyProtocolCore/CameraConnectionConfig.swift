@@ -145,6 +145,10 @@ public protocol SonyCameraClient: Sendable {
     func setProperty(code: UInt16, dataType: UInt16, value: Int64) async throws
     func openLiveViewStream() async throws -> SonyLiveViewStream
     func triggerSingleShutter() async throws
+    /// Holds S1+S2 pressed for continuous burst shooting (when camera drive mode is Hi+/Hi/Mid/Lo).
+    func beginContinuousShutter() async throws
+    /// Releases S2 then S1 to stop continuous burst shooting.
+    func endContinuousShutter() async throws
     func triggerAutofocus() async throws -> AutofocusResult
     /// Holds or releases S1 half-press (`0xD2C1`) so Real-time Eye AF / Subject Tracking stays live while composing.
     func setAutofocusHold(_ active: Bool) async throws
@@ -169,4 +173,6 @@ public extension SonyCameraClient {
 
     func setAutofocusHold(_ active: Bool) async throws {}
     func cancelTouchTracking() async throws {}
+    func beginContinuousShutter() async throws { try await triggerSingleShutter() }
+    func endContinuousShutter() async throws {}
 }

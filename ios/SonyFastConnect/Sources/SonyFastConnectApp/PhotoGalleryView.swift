@@ -39,14 +39,19 @@ struct PhotoGalleryView: View {
     @State private var toastToken: UUID = UUID()
     @State private var cache = BoundedImageCache()
     @State private var cacheRevision: Int = 0
+    @State private var connectionEpoch: Int = 0
     @State private var loadingKeys: Set<String> = []
     @State private var pagerSelection: Int?
 
-    // Date jump & drag multi-select
+    // Date jump & Apple Photos-style swipe multi-select
     @State private var showDateJumper: Bool = false
     @State private var pendingJumpDay: String?
     @State private var frameBook = GalleryFrameBook()
     @State private var isDragSelecting: Bool = false
+    @State private var dragSelectEvaluated: Bool = false
+    @State private var dragSelectStartIndex: Int?
+    @State private var dragSelectAdding: Bool = true
+    @State private var dragSelectBaseKeys: Set<String> = []
     private static let gallerySpace = "sfc.gallery.scroll"
 
     // Filters & sorting
@@ -143,6 +148,40 @@ struct PhotoGalleryView: View {
                     if batchManager.isRunning || !batchManager.queue.isEmpty || !batchManager.statusBanner.isEmpty {
                         batchProgressBanner
                             .padding(.top, 6)
+                    } else if !isSelecting && !unimportedItems.isEmpty, let activeClient = client {
+                        // Top inline incremental import strip (safe from bottom thumb-scroll accidental taps)
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text("\(unimportedItems.count) 张新照片尚未导入")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                resetSelectDragState()
+                                batchManager.startBatch(
+                                    items: unimportedItems,
+                                    client: activeClient,
+                                    indexStore: importedStore,
+                                    skipAlreadyImported: true,
+                                    gpsLocationProvider: { writePhoneGPS ? locationProvider.latestLocation : nil }
+                                )
+                            } label: {
+                                Label("一键导入", systemImage: "square.and.arrow.down.on.square")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color(uiColor: .systemBackground))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Color.primary)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color.secondary.opacity(0.08))
                     }
 
                     if displayed.isEmpty {
@@ -156,7 +195,7 @@ struct PhotoGalleryView: View {
                                         LazyVGrid(columns: gridColumns, spacing: 3) {
                                             ForEach(group.items, id: \.uniqueKey) { item in
                                                 thumbnailCell(for: item)
-                                                    .task(id: item.uniqueKey) {
+                                                    .task(id: "\(item.uniqueKey)-\(connectionEpoch)") {
                                                         await loadPreviewIfNeeded(for: item, requireFull: false)
                                                     }
                                                     .onTapGesture {
@@ -176,10 +215,6 @@ struct PhotoGalleryView: View {
                                                             }
                                                         }
                                                     }
-                                                    .modifier(SelectDragModifier(
-                                                        isEnabled: isSelecting,
-                                                        gesture: dragSelectGesture(for: item)
-                                                    ))
                                                     .contentShape(Rectangle())
                                                     .modifier(SelectAwareContextMenu(isEnabled: !isSelecting) {
                                                         Button {
@@ -258,11 +293,20 @@ struct PhotoGalleryView: View {
                                 .padding(.vertical, 12)
                             }
 
-                            // Bottom clearance for floating pill
-                            Color.clear.frame(height: 68)
+                            // Small bottom breathing room
+                            Color.clear.frame(height: 16)
                         }
+                        .scrollDisabled(isDragSelecting)
+                        .simultaneousGesture(
+                            applePhotosSwipeSelectGesture(displayed: displayed, indexByKey: indexByKey),
+                            including: isSelecting ? .all : .none
+                        )
                         .refreshable {
-                            await refreshMediaList()
+                            // Run in an unstructured Task so SwiftUI releasing the pull-to-refresh gesture
+                            // never cancels 0x923C mid-fetch!
+                            await Task { @MainActor in
+                                await refreshMediaList()
+                            }.value
                         }
                         .coordinateSpace(name: Self.gallerySpace)
                         .onPreferenceChange(GalleryCellFrameKey.self) { frameBook.frames = $0 }
@@ -285,33 +329,6 @@ struct PhotoGalleryView: View {
                     if isSelecting {
                         batchSelectionToolbar(filteredItems: filtered)
                     }
-                }
-
-                // Floating 1-tap incremental import pill
-                if !isSelecting && !batchManager.isRunning && !unimportedItems.isEmpty, let activeClient = client {
-                    Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        resetSelectDragState()
-                        batchManager.startBatch(
-                            items: unimportedItems,
-                            client: activeClient,
-                            indexStore: importedStore,
-                            skipAlreadyImported: true,
-                            gpsLocationProvider: { writePhoneGPS ? locationProvider.latestLocation : nil }
-                        )
-                    } label: {
-                        Label("一键导入 \(unimportedItems.count) 张新照片", systemImage: "square.and.arrow.down.on.square.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color(uiColor: .systemBackground))
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 12)
-                            .background(Color.primary)
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .shadow(color: .black.opacity(0.20), radius: 10, y: 4)
-                    .padding(.bottom, 14)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 // Subtle floating toast banner at top
@@ -440,7 +457,7 @@ struct PhotoGalleryView: View {
             }
             .onAppear {
                 if writePhoneGPS { locationProvider.startUpdating() }
-                if client != nil && mediaItems.filter({ Int($0.slot) == selectedSlotFilter }).isEmpty && !isLoadingMedia {
+                if client != nil && !isLoadingMedia && !batchManager.isRunning {
                     Task { await refreshMediaList() }
                 }
             }
@@ -494,14 +511,21 @@ struct PhotoGalleryView: View {
             }
             .onChange(of: client == nil) { isDisconnected in
                 if isDisconnected {
-                    batchManager.cancel()
-                    cache.clearAll()
-                    exifByKey.removeAll()
+                    if batchManager.isRunning {
+                        batchManager.cancel()
+                    }
                     loadingKeys.removeAll()
                     selectedKeys.removeAll()
                     isSelecting = false
                     pagerSelection = nil
                     resetSelectDragState()
+                } else {
+                    // Reconnected after lock screen / disconnect: bump epoch so all visible cells immediately reload missing thumbnails
+                    connectionEpoch += 1
+                    cacheRevision += 1
+                    if !isLoadingMedia && !batchManager.isRunning {
+                        Task { await refreshMediaList() }
+                    }
                 }
             }
         }
@@ -742,51 +766,68 @@ struct PhotoGalleryView: View {
         pendingJumpDay = day
     }
 
-    private func dragSelectGesture(for item: CameraMediaItem) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.4)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.gallerySpace)))
+    /// Apple Photos-style swipe-to-select: in multi-select mode, swiping horizontally across any photo
+    /// locks into range selection (and can continue diagonally across rows); vertical drags keep scrolling normally.
+    private func applePhotosSwipeSelectGesture(
+        displayed: [CameraMediaItem],
+        indexByKey: [String: Int]
+    ) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .named(Self.gallerySpace))
             .onChanged { value in
-                switch value {
-                case .first(true):
-                    // Reset any stale coordinate from a previously cancelled gesture.
-                    frameBook.lastPoint = nil
-                case .second(true, let drag):
-                    if !isDragSelecting {
+                guard isSelecting else { return }
+                if !dragSelectEvaluated {
+                    let dx = abs(value.translation.width)
+                    let dy = abs(value.translation.height)
+                    guard max(dx, dy) >= 10 else { return }
+                    dragSelectEvaluated = true
+                    // Horizontal-first swipe activates Apple Photos range selection; vertical swipe scrolls normally
+                    guard dx > dy * 1.1 else { return }
+                    if let startKey = hitKey(at: value.startLocation),
+                       let startIdx = indexByKey[startKey] {
                         isDragSelecting = true
-                        frameBook.lastPoint = drag?.location
-                        insertSelection(item.uniqueKey)
+                        dragSelectStartIndex = startIdx
+                        dragSelectAdding = !selectedKeys.contains(startKey)
+                        dragSelectBaseKeys = selectedKeys
+                        applyDragSelectRange(from: startIdx, to: startIdx, displayed: displayed)
                     }
-                    if let drag {
-                        selectItems(at: drag.location)
-                    }
-                default:
-                    break
+                }
+                guard isDragSelecting, let startIdx = dragSelectStartIndex else { return }
+                if let curKey = hitKey(at: value.location),
+                   let curIdx = indexByKey[curKey] {
+                    applyDragSelectRange(from: startIdx, to: curIdx, displayed: displayed)
                 }
             }
             .onEnded { _ in
                 isDragSelecting = false
-                frameBook.lastPoint = nil
+                dragSelectEvaluated = false
+                dragSelectStartIndex = nil
+                dragSelectBaseKeys = []
             }
     }
 
-    private func insertSelection(_ key: String) {
-        if selectedKeys.insert(key).inserted {
-            UISelectionFeedbackGenerator().selectionChanged()
+    private func hitKey(at point: CGPoint) -> String? {
+        for (key, frame) in frameBook.frames where frame.contains(point) {
+            return key
         }
+        return nil
     }
 
-    private func selectItems(at point: CGPoint) {
-        let previous = frameBook.lastPoint ?? point
-        frameBook.lastPoint = point
-        let dx = point.x - previous.x
-        let dy = point.y - previous.y
-        let steps = max(1, Int(max(abs(dx), abs(dy)) / 8))
-        for step in 0...steps {
-            let t = CGFloat(step) / CGFloat(steps)
-            let sample = CGPoint(x: previous.x + dx * t, y: previous.y + dy * t)
-            for (key, frame) in frameBook.frames where frame.contains(sample) {
-                insertSelection(key)
+    private func applyDragSelectRange(from startIdx: Int, to endIdx: Int, displayed: [CameraMediaItem]) {
+        let lo = max(0, min(startIdx, endIdx))
+        let hi = min(displayed.count - 1, max(startIdx, endIdx))
+        guard lo <= hi else { return }
+        var next = dragSelectBaseKeys
+        for idx in lo...hi {
+            let key = displayed[idx].uniqueKey
+            if dragSelectAdding {
+                next.insert(key)
+            } else {
+                next.remove(key)
             }
+        }
+        if next != selectedKeys {
+            selectedKeys = next
+            UISelectionFeedbackGenerator().selectionChanged()
         }
     }
 
@@ -794,6 +835,9 @@ struct PhotoGalleryView: View {
         frameBook.frames = [:]
         frameBook.lastPoint = nil
         isDragSelecting = false
+        dragSelectEvaluated = false
+        dragSelectStartIndex = nil
+        dragSelectBaseKeys = []
         pendingJumpDay = nil
     }
 
@@ -812,20 +856,36 @@ struct PhotoGalleryView: View {
 
     @MainActor
     private func refreshMediaList() async {
-        guard let client else { return }
+        guard let client, !isLoadingMedia else { return }
         resetSelectDragState()
         let slot = UInt32(selectedSlotFilter)
         isLoadingMedia = true
         defer { isLoadingMedia = false }
         visibleLimit = 60
         do {
-            let items = try await client.listContents(slot: slot)
+            var items: [CameraMediaItem]
+            do {
+                items = try await client.listContents(slot: slot)
+            } catch is CancellationError {
+                return
+            } catch {
+                // Right after shooting, A7M5 may briefly be busy updating its DB — retry once if session is alive.
+                if await client.isSessionAlive() {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    items = try await client.listContents(slot: slot)
+                } else {
+                    throw error
+                }
+            }
             guard UInt32(selectedSlotFilter) == slot else { return }
             mediaItems = items
             exifByKey.removeAll()
             // 照片库扫描在后台进行，按拍摄日期区间 SQLite 谓词过滤（<5ms）。
             Task { await refreshLibraryIndex() }
+        } catch is CancellationError {
+            return
         } catch {
+            print("[SonyFastConnect][Photos] refreshMediaList slot \(slot) failed: \(error)")
             showToast("读取卡槽失败：\(error.localizedDescription)")
         }
     }
@@ -994,8 +1054,6 @@ private struct SwipePhotoViewer: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-
             TabView(selection: $currentIndex) {
                 ForEach(Array(items.enumerated()), id: \.element.uniqueKey) { index, item in
                     ZoomablePhotoPage(
@@ -1135,6 +1193,8 @@ private struct SwipePhotoViewer: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
     }
 }
 
@@ -1142,42 +1202,158 @@ private struct ZoomablePhotoPage: View {
     let item: CameraMediaItem
     let image: UIImage?
     let revision: Int
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
 
     var body: some View {
         let _ = revision
         ZStack {
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(scale)
-                    .gesture(
-                        MagnificationGesture()
-                            .onChanged { value in
-                                scale = max(1.0, min(4.0, lastScale * value))
-                            }
-                            .onEnded { _ in
-                                lastScale = scale
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            if scale > 1.05 {
-                                scale = 1.0
-                                lastScale = 1.0
-                            } else {
-                                scale = 2.5
-                                lastScale = 2.5
-                            }
-                        }
-                    }
+                NativeZoomableImageView(image: image, resetKey: item.uniqueKey)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ProgressView().tint(.white)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Native iOS Photos-grade `UIScrollView` zoom & pan container:
+/// - At 1x zoom, passes horizontal swipes straight to `TabView(.page)`
+/// - When zoomed (> 1x, up to 6x), owns 2D panning with native inertia & edge bounce so gentle drags inspect details
+///   instead of accidentally switching photos; double-tap zooms into the tapped detail point.
+private struct NativeZoomableImageView: UIViewRepresentable {
+    let image: UIImage
+    let resetKey: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> ZoomableHostScrollView {
+        let scrollView = ZoomableHostScrollView()
+        scrollView.delegate = context.coordinator
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 6.0
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.bouncesZoom = true
+        scrollView.bounces = true
+        scrollView.alwaysBounceHorizontal = false
+        scrollView.alwaysBounceVertical = false
+        scrollView.decelerationRate = .fast
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.backgroundColor = .clear
+
+        let imageView = scrollView.imageView
+        imageView.image = image
+        context.coordinator.scrollView = scrollView
+        context.coordinator.lastResetKey = resetKey
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        return scrollView
+    }
+
+    func updateUIView(_ scrollView: ZoomableHostScrollView, context: Context) {
+        if scrollView.imageView.image !== image {
+            scrollView.imageView.image = image
+            scrollView.updateFittedImageFrameIfNeeded(force: true)
+        }
+        if context.coordinator.lastResetKey != resetKey {
+            context.coordinator.lastResetKey = resetKey
+            scrollView.setZoomScale(1.0, animated: false)
+            scrollView.contentOffset = .zero
+        }
+    }
+
+    final class ZoomableHostScrollView: UIScrollView {
+        let imageView: UIImageView = {
+            let iv = UIImageView()
+            iv.contentMode = .scaleAspectFit
+            iv.clipsToBounds = true
+            iv.backgroundColor = .clear
+            return iv
+        }()
+
+        private var lastBoundsSize: CGSize = .zero
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            addSubview(imageView)
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            updateFittedImageFrameIfNeeded(force: false)
+            centerImageView()
+        }
+
+        func updateFittedImageFrameIfNeeded(force: Bool) {
+            let bSize = bounds.size
+            guard bSize.width > 1, bSize.height > 1 else { return }
+            guard force || bSize != lastBoundsSize else { return }
+            lastBoundsSize = bSize
+
+            let fitted: CGSize
+            if let imgSize = imageView.image?.size, imgSize.width > 0, imgSize.height > 0 {
+                let s = min(bSize.width / imgSize.width, bSize.height / imgSize.height)
+                fitted = CGSize(width: imgSize.width * s, height: imgSize.height * s)
+            } else {
+                fitted = bSize
+            }
+
+            let savedZoom = zoomScale
+            if abs(savedZoom - 1.0) > 0.001 {
+                setZoomScale(1.0, animated: false)
+            }
+            imageView.frame = CGRect(origin: .zero, size: fitted)
+            contentSize = fitted
+            if abs(savedZoom - 1.0) > 0.001 {
+                setZoomScale(savedZoom, animated: false)
+            }
+            centerImageView()
+        }
+
+        func centerImageView() {
+            let bSize = bounds.size
+            let cSize = contentSize
+            let offsetX = max(0, (bSize.width - cSize.width) * 0.5)
+            let offsetY = max(0, (bSize.height - cSize.height) * 0.5)
+            imageView.center = CGPoint(x: cSize.width * 0.5 + offsetX, y: cSize.height * 0.5 + offsetY)
+        }
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        weak var scrollView: ZoomableHostScrollView?
+        var lastResetKey: String = ""
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            (scrollView as? ZoomableHostScrollView)?.imageView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            (scrollView as? ZoomableHostScrollView)?.centerImageView()
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard let sv = scrollView else { return }
+            if sv.zoomScale > 1.05 {
+                sv.setZoomScale(1.0, animated: true)
+            } else {
+                let targetScale: CGFloat = 2.8
+                let pt = gesture.location(in: sv.imageView)
+                let w = sv.bounds.width / targetScale
+                let h = sv.bounds.height / targetScale
+                let rect = CGRect(x: pt.x - w / 2, y: pt.y - h / 2, width: w, height: h)
+                sv.zoom(to: rect, animated: true)
+            }
+        }
     }
 }
 

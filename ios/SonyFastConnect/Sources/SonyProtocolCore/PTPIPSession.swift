@@ -19,6 +19,7 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
     private var commandBusy = false
     private var commandWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private var controlSequenceBusy = false
+    private var lastContinuousS2DownAt: Date?
     private var activeDownloadPaths: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     private static let maxCommandFrameLength: UInt32 = 16 * 1024 * 1024
@@ -89,8 +90,9 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         let localPort = try await tunnelProvider.openForwardChannel(config: config)
         print("[SonyFastConnect][PTP] Dialing local forward 127.0.0.1:\(localPort)...")
         let cmd = try await dialer.dial(host: "127.0.0.1", port: localPort)
-        // Shared command channel: never cancel mid-packet because of a cancelled UI task; detect dead camera via idle timeout.
-        cmd.configure(idleTimeout: 10, cancelOnTaskCancel: false)
+        // Shared command channel: never cancel mid-packet because of a cancelled UI task;
+        // 25s idle timeout allows A7M5 to finish rebuilding its media DB right after shooting.
+        cmd.configure(idleTimeout: 25, cancelOnTaskCancel: false)
         self.commandTransport = cmd
 
         // 1. Command channel handshake
@@ -187,8 +189,18 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         var items: [CameraMediaItem] = []
 
         for slot in slots {
-            let (dateData, dateCode) = try await performOperation(.sonyGetCapturedDates, parameters: [slot])
-            print("[SonyFastConnect][Photos] Slot \(slot) 0x923B code=0x\(String(dateCode, radix: 16)) bytes=\(dateData.count)")
+            // Retry briefly if A7M5 is still finalizing its media DB right after shooting (0x2019 DeviceBusy).
+            var dateData = Data()
+            var dateCode: UInt16 = 0
+            for attempt in 0..<3 {
+                (dateData, dateCode) = try await performOperation(.sonyGetCapturedDates, parameters: [slot])
+                print("[SonyFastConnect][Photos] Slot \(slot) 0x923B code=0x\(String(dateCode, radix: 16)) bytes=\(dateData.count)")
+                if dateCode == PTPResponseCode.deviceBusy.rawValue && attempt < 2 {
+                    try await Task.sleep(nanoseconds: 600_000_000)
+                    continue
+                }
+                break
+            }
             guard dateCode == PTPResponseCode.ok.rawValue, dateData.count >= 4 else {
                 continue
             }
@@ -204,17 +216,26 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
             let pageSize: UInt32 = 100
 
             for pageIdx in 0..<1000 {
-                let (listData, listCode) = try await performOperation(
-                    .sonyGetContentsList,
-                    parameters: [
-                        UInt32(truncatingIfNeeded: afterMS),
-                        UInt32(truncatingIfNeeded: afterMS >> 32),
-                        pageSize,
-                        slot,
-                        0
-                    ]
-                )
-                print("[SonyFastConnect][Photos] Slot \(slot) page \(pageIdx) 0x923C code=0x\(String(listCode, radix: 16)) bytes=\(listData.count)")
+                var listData = Data()
+                var listCode: UInt16 = 0
+                for attempt in 0..<3 {
+                    (listData, listCode) = try await performOperation(
+                        .sonyGetContentsList,
+                        parameters: [
+                            UInt32(truncatingIfNeeded: afterMS),
+                            UInt32(truncatingIfNeeded: afterMS >> 32),
+                            pageSize,
+                            slot,
+                            0
+                        ]
+                    )
+                    print("[SonyFastConnect][Photos] Slot \(slot) page \(pageIdx) 0x923C code=0x\(String(listCode, radix: 16)) bytes=\(listData.count)")
+                    if listCode == PTPResponseCode.deviceBusy.rawValue && attempt < 2 {
+                        try await Task.sleep(nanoseconds: 600_000_000)
+                        continue
+                    }
+                    break
+                }
                 guard listCode == PTPResponseCode.ok.rawValue, !listData.isEmpty else {
                     break
                 }
@@ -478,13 +499,7 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
         guard code == PTPResponseCode.ok.rawValue else {
             throw PTPIPError.responseError(operation: PTPOperationCode.sonyGetAllExtProps.rawValue, code: code)
         }
-        let parsed = SonyPropertyCodec.parseAllProperties(from: data)
-        if let look = parsed[SonyPropertyCode.creativeLook.rawValue] {
-            print("[SonyFastConnect][Props] CreativeLook 0xD0FA type=\(look.dataType) writable=\(look.writable) enabled=\(look.enabled) cur=\(look.currentInt) count=\(look.settableValues.count)")
-        } else if let legacy = parsed[SonyPropertyCode.legacyCreativeStyle.rawValue] {
-            print("[SonyFastConnect][Props] LegacyStyle 0xD21B type=\(legacy.dataType) writable=\(legacy.writable) enabled=\(legacy.enabled) cur=\(legacy.currentInt) count=\(legacy.settableValues.count)")
-        }
-        return parsed
+        return SonyPropertyCodec.parseAllProperties(from: data)
     }
 
     /// Writes a Sony extended device property value via 0x9205.
@@ -551,8 +566,8 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
     }
 
     /// Sends one S1/S2 shutter sequence via Sony 0x9207:
-    /// 1. Half-press S1 and wait briefly (up to 350ms) for camera AF lock (0xD213) without blocking when already focused
-    /// 2. Brief 15ms S2 pulse to prevent accidental multi-shot bursts even in continuous drive mode
+    /// 1. Half-press S1 and wait (up to 650ms, returns immediately once AF locks) for camera AF lock (0xD213)
+    /// 2. Hold S2 for 60ms (long enough to prevent SSH/TCP coalescing & firmware drop, short enough to fire 1 shot even in Hi+ burst)
     /// 3. Release S2, pause 50ms, release S1. Never auto-retries on failure.
     public func triggerSingleShutter() async throws {
         guard sessionOpen else { throw PTPIPError.notConnected }
@@ -564,10 +579,10 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
 
         try await sendSonyControl(.shutterS1HalfPress, value: 2)
         do {
-            _ = await pollAutofocusIndication(maxWaitMS: 350, pollIntervalMS: 65, doFinalFullFetch: false)
+            _ = await pollAutofocusIndication(maxWaitMS: 650, pollIntervalMS: 65, doFinalFullFetch: false)
             try await sendSonyControl(.shutterS2FullPress, value: 2)
             do {
-                try await Task.sleep(nanoseconds: 15_000_000)
+                try await Task.sleep(nanoseconds: 60_000_000)
                 try await sendSonyControl(.shutterS2FullPress, value: 1)
             } catch {
                 try? await sendSonyControl(.shutterS2FullPress, value: 1)
@@ -579,6 +594,45 @@ public actor PTPIPSonyCameraClient: SonyCameraClient {
             try? await sendSonyControl(.shutterS1HalfPress, value: 1)
             throw error
         }
+    }
+
+    /// Presses and holds S1 + S2 for continuous burst shooting until `endContinuousShutter()` is called.
+    public func beginContinuousShutter() async throws {
+        guard sessionOpen else { throw PTPIPError.notConnected }
+        guard !controlSequenceBusy else {
+            throw PTPIPError.responseError(operation: PTPOperationCode.sonySDIOControlDevice.rawValue, code: PTPResponseCode.deviceBusy.rawValue)
+        }
+        controlSequenceBusy = true
+        do {
+            try await sendSonyControl(.shutterS1HalfPress, value: 2)
+            _ = await pollAutofocusIndication(maxWaitMS: 220, pollIntervalMS: 55, doFinalFullFetch: false)
+            try await sendSonyControl(.shutterS2FullPress, value: 2)
+            lastContinuousS2DownAt = Date()
+        } catch {
+            lastContinuousS2DownAt = nil
+            try? await sendSonyControl(.shutterS2FullPress, value: 1)
+            try? await sendSonyControl(.shutterS1HalfPress, value: 1)
+            controlSequenceBusy = false
+            throw error
+        }
+    }
+
+    /// Releases S2 then S1 to stop continuous burst shooting, guaranteeing a minimum 60ms S2 hold so a brief hold still captures cleanly.
+    public func endContinuousShutter() async throws {
+        defer {
+            lastContinuousS2DownAt = nil
+            controlSequenceBusy = false
+        }
+        guard sessionOpen else { return }
+        if let downAt = lastContinuousS2DownAt {
+            let elapsed = Date().timeIntervalSince(downAt)
+            if elapsed < 0.060 {
+                try? await Task.sleep(nanoseconds: UInt64((0.060 - elapsed) * 1_000_000_000))
+            }
+        }
+        try? await sendSonyControl(.shutterS2FullPress, value: 1)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        try? await sendSonyControl(.shutterS1HalfPress, value: 1)
     }
 
     /// Holds or releases shutter S1 half-press (`0xD2C1`) so Sony's Real-time Eye AF & Subject Tracking stay actively locked.

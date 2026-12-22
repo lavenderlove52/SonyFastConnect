@@ -10,6 +10,9 @@ import CoreLocation
 /// Lets users pick ARW / JPEG photos directly from the iPhone Photos library (including ARW originals
 /// previously saved by this app!), open from Files app (SSD / iCloud), or resume recently cached ARWs.
 struct RAWStudioTabView: View {
+    var isCameraConnected: Bool = false
+    var onDisconnectCamera: (() -> Void)? = nil
+
     @State private var selectedPickerItem: PhotosPickerItem?
     @State private var activeEditorSource: RAWEditorSource?
     @State private var showCanvasStudio: Bool = false
@@ -31,11 +34,10 @@ struct RAWStudioTabView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 18) {
+                VStack(spacing: 14) {
                     heroCard
-                    canvasStudioCard
-                    livePhotoCard
-                    lutLibraryCard
+                    creativeToolsGrid
+                    lutLibraryRow
 
                     if let status = statusBanner {
                         HStack(spacing: 8) {
@@ -60,6 +62,21 @@ struct RAWStudioTabView: View {
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("P图工作室")
+            .toolbar {
+                if isCameraConnected {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            onDisconnectCamera?()
+                            statusBanner = "已断开相机连接，机身可正常休眠省电"
+                        } label: {
+                            Label("断开相机", systemImage: "wifi.slash")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .tint(.orange)
+                    }
+                }
+            }
             .onAppear {
                 refreshCachedFiles()
                 lutStore.reload()
@@ -199,117 +216,119 @@ struct RAWStudioTabView: View {
         )
     }
 
-    private var canvasStudioCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
-                        .frame(width: 48, height: 48)
-                    Image(systemName: "rectangle.on.rectangle.angled")
-                        .font(.title3.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("PS 自由画布 / 长图排版")
-                        .font(.headline)
-                    Text("自定义像素尺寸（默认 1000×10000 px）· 多图自由缩放拖动 · 磁吸对齐")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-
+    /// Distilled 2-column studio grid (eliminates repetitive full-width card stacking).
+    private var creativeToolsGrid: some View {
+        HStack(spacing: 12) {
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 showCanvasStudio = true
             } label: {
-                Label("打开自由画布", systemImage: "aspectratio")
-            }
-            .buttonStyle(AppleSecondaryPillStyle())
-        }
-        .padding(18)
-        .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(AppleTheme.hairline, lineWidth: 0.5)
-        )
-    }
-
-    private var livePhotoCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
-                        .frame(width: 48, height: 48)
-                    Image(systemName: "livephoto")
-                        .font(.title3.weight(.medium))
-                        .foregroundStyle(.primary)
+                VStack(alignment: .leading, spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "rectangle.on.rectangle.angled")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("PS 自由画布")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("长图排版 · 磁吸对齐")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("视频转 Live 实况图")
-                        .font(.headline)
-                    Text("单画面 / 三格横屏合并竖屏 · .cube LUT · 本机分辨率")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(AppleTheme.hairline, lineWidth: 0.5)
+                )
             }
+            .buttonStyle(.plain)
 
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 showLivePhotoStudio = true
             } label: {
-                Label("制作 Live 实况图", systemImage: "rectangle.split.1x2")
+                VStack(alignment: .leading, spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "livephoto")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Live 实况图")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("视频剪辑 · 三格竖屏")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(AppleTheme.hairline, lineWidth: 0.5)
+                )
             }
-            .buttonStyle(AppleSecondaryPillStyle())
+            .buttonStyle(.plain)
         }
-        .padding(18)
-        .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(AppleTheme.hairline, lineWidth: 0.5)
-        )
     }
 
-    private var lutLibraryCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
+    /// Compact single-row LUT library entry (no unnecessary card bloat).
+    private var lutLibraryRow: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showLUTManager = true
+        } label: {
+            HStack(spacing: 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.primary.opacity(0.06))
-                        .frame(width: 48, height: 48)
+                        .frame(width: 36, height: 36)
                     Image(systemName: "cube.transparent")
-                        .font(.title3.weight(.medium))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                 }
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("本机 .cube LUT 库")
-                        .font(.headline)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
                     Text(lutStore.savedLUTs.isEmpty
-                         ? "统一管理 3D LUT · ARW 与 Live 图共用 · 支持导出到 SD 卡"
-                         : "已保存 \(lutStore.savedLUTs.count) 个 LUT · ARW 与 Live 图共用")
-                        .font(.caption)
+                         ? "导入 3D LUT，调色与实况图共用"
+                         : "已保存 \(lutStore.savedLUTs.count) 个 LUT · 支持导出到 SD 卡")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-
-            Button {
-                showLUTManager = true
-            } label: {
-                Label("管理 / 导出 LUT", systemImage: "square.stack.3d.up")
-            }
-            .buttonStyle(AppleSecondaryPillStyle())
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(AppleTheme.hairline, lineWidth: 0.5)
+            )
         }
-        .padding(18)
-        .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(AppleTheme.hairline, lineWidth: 0.5)
-        )
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder

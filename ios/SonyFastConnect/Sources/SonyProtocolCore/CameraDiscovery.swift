@@ -92,61 +92,122 @@ public enum CameraDiscovery {
 
     /// Probes a specific camera IP to determine whether it speaks A7M5 SSH+PTP/IP,
     /// α6400 ScalarWebAPI/UPnP, or direct plaintext PTP/IP.
+    private final class AtomicFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+
+        var isSet: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+
+        func set() {
+            lock.lock()
+            value = true
+            lock.unlock()
+        }
+    }
+
     public static func detectProtocol(ip: String, timeoutMS: Int32 = 1200) async -> DetectedCameraProtocol {
-        await Task.detached(priority: .userInitiated) {
-            // 1. Check SSH port 22 (A7M5 / Creators' App)
-            if probeTCPPort(ip: ip, port: 22, timeoutMS: timeoutMS) {
-                return .sshPTPIP
-            }
-            // 2. Check Sony α6400 / Imaging Edge Mobile UPnP & ScalarWebAPI ports
-            for port: UInt16 in [64321, 8080, 10000, 61000] {
-                if probeTCPPort(ip: ip, port: port, timeoutMS: min(timeoutMS, 500)) {
-                    return .scalarWebAPI
+        let cancelled = AtomicFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // Run blocking POSIX poll on a dedicated GCD thread (NEVER on Swift's cooperative thread pool!)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if cancelled.isSet {
+                        continuation.resume(returning: .unknown)
+                        return
+                    }
+                    // 1. Check SSH port 22 (A7M5 / Creators' App)
+                    if probeTCPPort(ip: ip, port: 22, timeoutMS: timeoutMS) {
+                        continuation.resume(returning: .sshPTPIP)
+                        return
+                    }
+                    // 2. Check Sony α6400 / Imaging Edge Mobile UPnP & ScalarWebAPI ports
+                    for port: UInt16 in [64321, 8080, 10000, 61000] {
+                        if cancelled.isSet {
+                            continuation.resume(returning: .unknown)
+                            return
+                        }
+                        if probeTCPPort(ip: ip, port: port, timeoutMS: min(timeoutMS, 450)) {
+                            continuation.resume(returning: .scalarWebAPI)
+                            return
+                        }
+                    }
+                    if cancelled.isSet {
+                        continuation.resume(returning: .unknown)
+                        return
+                    }
+                    // 3. Check direct plaintext PTP/IP port 15740
+                    if probeTCPPort(ip: ip, port: 15740, timeoutMS: min(timeoutMS, 450)) {
+                        continuation.resume(returning: .directPTPIP)
+                        return
+                    }
+                    continuation.resume(returning: .unknown)
                 }
             }
-            // 3. Check direct plaintext PTP/IP port 15740
-            if probeTCPPort(ip: ip, port: 15740, timeoutMS: min(timeoutMS, 500)) {
-                return .directPTPIP
-            }
-            return .unknown
-        }.value
+        } onCancel: {
+            cancelled.set()
+        }
     }
 
     public static func discoverCameras(timeoutMS: Int32 = 350) async -> [DiscoveredCamera] {
         let candidates = buildCandidateTargets()
         guard !candidates.isEmpty else { return [] }
 
-        return await withTaskGroup(of: DiscoveredCamera?.self) { group in
-            var results: [DiscoveredCamera] = []
-            let maxConcurrency = 32
-            var iterator = candidates.makeIterator()
+        let stopFlag = AtomicFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // Offload POSIX socket sweep completely off Swift's cooperative pool so UI/Tasks never starve or freeze!
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let resultLock = NSLock()
+                    var results: [DiscoveredCamera] = []
+                    let sem = DispatchSemaphore(value: 20)
+                    let group = DispatchGroup()
+                    let workerQueue = DispatchQueue.global(qos: .userInitiated)
 
-            for _ in 0..<maxConcurrency {
-                guard let next = iterator.next() else { break }
-                group.addTask {
-                    probeAnyCameraHost(ip: next.ip, modeLabel: next.modeLabel, timeoutMS: timeoutMS)
-                }
-            }
-
-            for await found in group {
-                if let cam = found {
-                    results.append(cam)
-                }
-                if let next = iterator.next() {
-                    group.addTask {
-                        probeAnyCameraHost(ip: next.ip, modeLabel: next.modeLabel, timeoutMS: timeoutMS)
+                    for target in candidates {
+                        if stopFlag.isSet { break }
+                        sem.wait()
+                        if stopFlag.isSet {
+                            sem.signal()
+                            break
+                        }
+                        group.enter()
+                        workerQueue.async {
+                            defer {
+                                sem.signal()
+                                group.leave()
+                            }
+                            if stopFlag.isSet { return }
+                            if let cam = probeAnyCameraHost(ip: target.ip, modeLabel: target.modeLabel, timeoutMS: timeoutMS) {
+                                resultLock.lock()
+                                results.append(cam)
+                                resultLock.unlock()
+                                // Found a Sony camera: stop scanning the rest of the /24 subnet immediately!
+                                stopFlag.set()
+                            }
+                        }
                     }
+
+                    group.wait()
+
+                    resultLock.lock()
+                    var finalResults = results
+                    resultLock.unlock()
+
+                    finalResults.sort { a, b in
+                        let aPriority = (a.sshBanner.contains("OpenSSH_8.2") || a.detectedProtocol == .scalarWebAPI) ? 0 : 1
+                        let bPriority = (b.sshBanner.contains("OpenSSH_8.2") || b.detectedProtocol == .scalarWebAPI) ? 0 : 1
+                        if aPriority != bPriority { return aPriority < bPriority }
+                        return a.ip < b.ip
+                    }
+                    continuation.resume(returning: finalResults)
                 }
             }
-
-            // Prefer Sony/Ubuntu OpenSSH banners, ScalarWebAPI cameras, and Wi-Fi Direct first
-            results.sort { a, b in
-                let aPriority = (a.sshBanner.contains("OpenSSH_8.2") || a.detectedProtocol == .scalarWebAPI) ? 0 : 1
-                let bPriority = (b.sshBanner.contains("OpenSSH_8.2") || b.detectedProtocol == .scalarWebAPI) ? 0 : 1
-                if aPriority != bPriority { return aPriority < bPriority }
-                return a.ip < b.ip
-            }
-            return results
+        } onCancel: {
+            stopFlag.set()
         }
     }
 

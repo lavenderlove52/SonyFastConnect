@@ -217,6 +217,9 @@ private enum HSLComponent: String, CaseIterable, Identifiable {
 
 /// Dark-room 14-bit Sony ARW & JPEG Color Grading Studio powered by LibRaw + Metal CoreImage.
 struct RAWColorEditorView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @AppStorage(AppPrefs.thermalSaverMode) private var thermalSaverMode: Bool = false
+
     let source: RAWEditorSource
     let gpsLocation: CLLocation?
     let onClose: () -> Void
@@ -274,150 +277,31 @@ struct RAWColorEditorView: View {
     @State private var rotateStartDeg: [UUID: Double] = [:]
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        VStack(spacing: 0) {
+            topToolbar
 
-            // Preview Canvas (bounded strictly between topToolbar & gradingDeck safeAreaInsets)
-            ZStack {
-                    if let displayImg = isComparingOriginal ? (originalImage ?? previewImage) : previewImage {
-                        GeometryReader { geo in
-                            let fitted = fittedImageSize(displayImg, in: geo.size)
-                            ZStack {
-                                Image(uiImage: displayImg)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: fitted.width, height: fitted.height)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        if selectedOverlayID != nil {
-                                            selectedOverlayID = nil
-                                        }
-                                    }
-                                    .gesture(panOrCompareGesture(fitted: fitted, container: geo.size))
-                                    .simultaneousGesture(zoomGesture(fitted: fitted, container: geo.size))
-                                    .simultaneousGesture(doubleTapZoomGesture)
-
-                                if !isComparingOriginal && fitted.width > 0 && fitted.height > 0 {
-                                    ForEach(overlays) { item in
-                                        let isSelected = (selectedOverlayID == item.id)
-                                        PhotoOverlayStickerView(
-                                            item: item,
-                                            referenceSize: fitted,
-                                            isSelected: isSelected
-                                        )
-                                        .contentShape(Rectangle())
-                                        .position(
-                                            x: item.normalizedPosition.x * fitted.width,
-                                            y: item.normalizedPosition.y * fitted.height
-                                        )
-                                        .onTapGesture(count: 2) {
-                                            selectedOverlayID = item.id
-                                            if item.kind == .text {
-                                                editingOverlayID = item.id
-                                                draftText = item.content
-                                                showTextInputSheet = true
-                                            }
-                                        }
-                                        .onTapGesture {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            selectedOverlayID = item.id
-                                            if selectedCategory != .text {
-                                                selectedCategory = .text
-                                            }
-                                        }
-                                        .gesture(stickerDragGesture(for: item, fitted: fitted))
-                                        .simultaneousGesture(stickerPinchGesture(for: item))
-                                        .simultaneousGesture(stickerRotateGesture(for: item))
-                                    }
-                                }
-                            }
-                            .frame(width: fitted.width, height: fitted.height)
-                            .scaleEffect(zoomScale)
-                            .offset(panOffset)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
-                        }
-                    } else if let err = errorMessage {
-                        VStack(spacing: 14) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.largeTitle)
-                                .foregroundStyle(AppleTheme.cameraGold)
-                            Text(err)
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.85))
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 24)
-                            Button("重试") {
-                                startLoading(force: true)
-                            }
-                            .buttonStyle(AppleGlassPillStyle(highlighted: true))
-                        }
-                    } else {
-                        VStack(spacing: 12) {
-                            ProgressView()
-                                .scaleEffect(1.2)
-                                .tint(.white)
-                            Text(loadingStage ?? "正在解码...")
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.8))
-                        }
-                    }
-
-                    // Top-left Before/After badge & Top-right Live Histogram
-                    VStack {
-                        HStack(alignment: .top) {
-                            if isComparingOriginal {
-                                Text("原图")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.black)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(AppleTheme.cameraGold)
-                                    .clipShape(Capsule())
-                            } else if previewImage != nil && zoomScale <= 1.005 {
-                                Text("长按对比原图")
-                                    .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.55))
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(.black.opacity(0.45))
-                                    .clipShape(Capsule())
-                            }
-                            Spacer()
-                            if showHistogram, let rgbHistogram {
-                                EditorHistogramView(histogram: rgbHistogram)
-                                    .frame(width: 112, height: 42)
-                                    .padding(5)
-                                    .background(.black.opacity(0.55))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
-                        Spacer()
-                        if let toast = toastText {
-                            Text(toast)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(.black.opacity(0.78))
-                                .clipShape(Capsule())
-                                .padding(.bottom, 10)
-                                .transition(.opacity)
-                        }
+            if horizontalSizeClass == .regular {
+                HStack(spacing: 0) {
+                    editorPreviewCanvas
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if previewImage != nil {
+                        Rectangle()
+                            .fill(AppleTheme.darkHairline)
+                            .frame(width: 0.5)
+                        iPadGradingInspector
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            topToolbar
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if previewImage != nil {
-                gradingDeck
+            } else {
+                editorPreviewCanvas
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if previewImage != nil {
+                    gradingDeck
+                }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear {
             startLoading(force: false)
@@ -484,6 +368,170 @@ struct RAWColorEditorView: View {
         }
     }
 
+    // MARK: - Preview Canvas & iPad Side Inspector
+
+    private var editorPreviewCanvas: some View {
+        ZStack {
+            if let displayImg = isComparingOriginal ? (originalImage ?? previewImage) : previewImage {
+                GeometryReader { geo in
+                    let fitted = fittedImageSize(displayImg, in: geo.size)
+                    ZStack {
+                        Image(uiImage: displayImg)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: fitted.width, height: fitted.height)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if selectedOverlayID != nil {
+                                    selectedOverlayID = nil
+                                }
+                            }
+                            .gesture(panOrCompareGesture(fitted: fitted, container: geo.size))
+                            .simultaneousGesture(zoomGesture(fitted: fitted, container: geo.size))
+                            .simultaneousGesture(doubleTapZoomGesture)
+
+                        if !isComparingOriginal && fitted.width > 0 && fitted.height > 0 {
+                            ForEach(overlays) { item in
+                                let isSelected = (selectedOverlayID == item.id)
+                                PhotoOverlayStickerView(
+                                    item: item,
+                                    referenceSize: fitted,
+                                    isSelected: isSelected
+                                )
+                                .contentShape(Rectangle())
+                                .position(
+                                    x: item.normalizedPosition.x * fitted.width,
+                                    y: item.normalizedPosition.y * fitted.height
+                                )
+                                .onTapGesture(count: 2) {
+                                    selectedOverlayID = item.id
+                                    if item.kind == .text {
+                                        editingOverlayID = item.id
+                                        draftText = item.content
+                                        showTextInputSheet = true
+                                    }
+                                }
+                                .onTapGesture {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    selectedOverlayID = item.id
+                                    if selectedCategory != .text {
+                                        selectedCategory = .text
+                                    }
+                                }
+                                .gesture(stickerDragGesture(for: item, fitted: fitted))
+                                .simultaneousGesture(stickerPinchGesture(for: item))
+                                .simultaneousGesture(stickerRotateGesture(for: item))
+                            }
+                        }
+                    }
+                    .frame(width: fitted.width, height: fitted.height)
+                    .scaleEffect(zoomScale)
+                    .offset(panOffset)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                }
+            } else if let err = errorMessage {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(AppleTheme.cameraGold)
+                    Text(err)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    Button("重试") {
+                        startLoading(force: true)
+                    }
+                    .buttonStyle(AppleGlassPillStyle(highlighted: true))
+                }
+            } else {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .scaleEffect(1.2)
+                        .tint(.white)
+                    Text(loadingStage ?? "正在解码...")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+            }
+
+            // Top-left Before/After badge & Top-right Live Histogram
+            VStack {
+                HStack(alignment: .top) {
+                    if isComparingOriginal {
+                        Text("原图")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(AppleTheme.cameraGold)
+                            .clipShape(Capsule())
+                    } else if previewImage != nil && zoomScale <= 1.005 {
+                        Text("长按对比原图")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.45))
+                            .clipShape(Capsule())
+                    }
+                    Spacer()
+                    if showHistogram, let rgbHistogram {
+                        EditorHistogramView(histogram: rgbHistogram)
+                            .frame(width: 112, height: 42)
+                            .padding(5)
+                            .background(.black.opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                Spacer()
+                if let toast = toastText {
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.78))
+                        .clipShape(Capsule())
+                        .padding(.bottom, 10)
+                        .transition(.opacity)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Lightroom iPad-style right inspector panel shown when `horizontalSizeClass == .regular`.
+    private var iPadGradingInspector: some View {
+        VStack(spacing: 0) {
+            categoryIconBar
+                .padding(.top, 6)
+            Rectangle()
+                .fill(AppleTheme.darkHairline)
+                .frame(height: 0.5)
+            ScrollView(.vertical, showsIndicators: false) {
+                Group {
+                    switch selectedCategory {
+                    case .presets:
+                        presetsPanel
+                    case .hsl:
+                        hslPanel
+                    case .text:
+                        stickerPanel
+                    case .light, .color, .effects, .detail:
+                        singleSliderPanel(for: selectedCategory)
+                    }
+                }
+                .padding(.vertical, 14)
+            }
+        }
+        .frame(width: 340)
+        .background(AppleTheme.studioDeck)
+    }
+
     // MARK: - Top Toolbar
 
     private var topToolbar: some View {
@@ -526,6 +574,9 @@ struct RAWColorEditorView: View {
             Menu {
                 Button {
                     showHistogram.toggle()
+                    if showHistogram && rgbHistogram == nil {
+                        scheduleRender()
+                    }
                 } label: {
                     Label(showHistogram ? "隐藏直方图" : "显示直方图", systemImage: "chart.bar.xaxis")
                 }
@@ -735,49 +786,53 @@ struct RAWColorEditorView: View {
                 .fill(AppleTheme.darkHairline)
                 .frame(height: 0.5)
 
-            // Bottom Lightroom-style 6-icon category dock
-            HStack(spacing: 0) {
-                ForEach(EditorCategory.allCases) { category in
-                    let isSelected = selectedCategory == category
-                    let hasEdits = categoryHasEdits(category)
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        selectedCategory = category
-                        if let first = GradingParam.params(for: category).first,
-                           !GradingParam.params(for: category).contains(selectedParam) {
-                            selectedParam = first
-                        }
-                    } label: {
-                        VStack(spacing: 4) {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: category.icon)
-                                    .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
-                                    .frame(width: 24, height: 20)
-                                if hasEdits {
-                                    Circle()
-                                        .fill(AppleTheme.cameraGold)
-                                        .frame(width: 4.5, height: 4.5)
-                                        .offset(x: 3, y: -1)
-                                }
-                            }
-                            Text(category.rawValue)
-                                .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
-                        }
-                        .foregroundStyle(isSelected ? .white : .white.opacity(0.45))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.bottom, 4)
+            // Bottom Lightroom-style category dock
+            categoryIconBar
         }
         .background(AppleTheme.studioDeck.ignoresSafeArea(edges: .bottom))
         .overlay(alignment: .top) {
             Rectangle().fill(AppleTheme.darkHairline).frame(height: 0.5)
         }
+    }
+
+    private var categoryIconBar: some View {
+        HStack(spacing: 0) {
+            ForEach(EditorCategory.allCases) { category in
+                let isSelected = selectedCategory == category
+                let hasEdits = categoryHasEdits(category)
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectedCategory = category
+                    if let first = GradingParam.params(for: category).first,
+                       !GradingParam.params(for: category).contains(selectedParam) {
+                        selectedParam = first
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: category.icon)
+                                .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
+                                .frame(width: 24, height: 20)
+                            if hasEdits {
+                                Circle()
+                                    .fill(AppleTheme.cameraGold)
+                                    .frame(width: 4.5, height: 4.5)
+                                    .offset(x: 3, y: -1)
+                            }
+                        }
+                        Text(category.rawValue)
+                            .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                    }
+                    .foregroundStyle(isSelected ? .white : .white.opacity(0.45))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.bottom, 4)
     }
 
     private func categoryHasEdits(_ category: EditorCategory) -> Bool {
@@ -1710,13 +1765,22 @@ struct RAWColorEditorView: View {
         renderTask?.cancel()
         let adj = adjustments
         let lut = activeLUT
+        let needHist = showHistogram
+        let debounceNS: UInt64
+        if thermalSaverMode {
+            let thermal = ProcessInfo.processInfo.thermalState
+            debounceNS = (thermal == .serious || thermal == .critical) ? 75_000_000 : 50_000_000
+        } else {
+            debounceNS = 24_000_000
+        }
         renderTask = Task {
-            // Coalesce rapid slider drags so the GPU actor doesn't queue back-to-back renders.
-            try? await Task.sleep(nanoseconds: 24_000_000)
+            try? await Task.sleep(nanoseconds: debounceNS)
             guard !Task.isCancelled else { return }
-            if let result = await engine.renderPreview(adjustments: adj, lut: lut), !Task.isCancelled {
+            if let result = await engine.renderPreview(adjustments: adj, lut: lut, includeHistogram: needHist), !Task.isCancelled {
                 self.previewImage = result.previewImage
-                self.rgbHistogram = result.histogram
+                if needHist {
+                    self.rgbHistogram = result.histogram
+                }
             }
         }
     }

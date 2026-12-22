@@ -7,6 +7,7 @@ import Accelerate
 struct LiveViewAnalysis: Sendable {
     let image: UIImage
     let histogramBins: [Float]? // 64 normalized luminance bins (0...1)
+    let sharpnessScore: Float?  // 0...100 focus-region edge sharpness score
 }
 
 /// Single-owner off-main-thread LiveView frame processor:
@@ -23,22 +24,24 @@ final class LiveViewProcessor {
     func process(
         jpegData: Data,
         enableHistogram: Bool,
-        enableFocusPeaking: Bool
+        enableFocusPeaking: Bool,
+        enableSharpnessMeter: Bool = false,
+        focusROI: CGPoint = CGPoint(x: 0.5, y: 0.5)
     ) -> LiveViewAnalysis? {
         guard let baseImage = UIImage(data: jpegData),
               let cgImage = baseImage.cgImage else {
             return nil
         }
 
-        if !enableHistogram && !enableFocusPeaking {
+        if !enableHistogram && !enableFocusPeaking && !enableSharpnessMeter {
             let ready = baseImage.preparingForDisplay() ?? baseImage
-            return LiveViewAnalysis(image: ready, histogramBins: nil)
+            return LiveViewAnalysis(image: ready, histogramBins: nil, sharpnessScore: nil)
         }
 
         let width = cgImage.width
         let height = cgImage.height
         guard width > 4, height > 4 else {
-            return LiveViewAnalysis(image: baseImage, histogramBins: nil)
+            return LiveViewAnalysis(image: baseImage, histogramBins: nil, sharpnessScore: nil)
         }
 
         let bytesPerRow = width * 4
@@ -56,6 +59,7 @@ final class LiveViewProcessor {
         let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
         var histOut: [Float]?
+        var sharpnessOut: Float?
         var outputCG: CGImage?
 
         rgbaBuffer.withUnsafeMutableBufferPointer { rgbaPtr in
@@ -119,7 +123,39 @@ final class LiveViewProcessor {
                     histOut = bins
                 }
 
-                // 2. Fast unchecked-pointer Focus Peaking overlay (bright red in BGRX order)
+                // 2. Focus-region sharpness score (mean gradient energy in 24% ROI around focus point, <0.1ms)
+                if enableSharpnessMeter {
+                    let roiHalfW = max(16, Int(Double(width) * 0.12))
+                    let roiHalfH = max(16, Int(Double(height) * 0.12))
+                    let cx = max(roiHalfW + 1, min(width - roiHalfW - 2, Int(Double(width) * Double(focusROI.x))))
+                    let cy = max(roiHalfH + 1, min(height - roiHalfH - 2, Int(Double(height) * Double(focusROI.y))))
+                    let x0 = max(1, cx - roiHalfW)
+                    let x1 = min(width - 2, cx + roiHalfW)
+                    let y0 = max(1, cy - roiHalfH)
+                    let y1 = min(height - 2, cy + roiHalfH)
+                    var sumGrad: Double = 0
+                    var count = 0
+                    var y = y0
+                    while y < y1 {
+                        let row = y * width
+                        var x = x0
+                        while x < x1 {
+                            let gx = Double(Int(lumaBase[row + x + 1]) - Int(lumaBase[row + x - 1]))
+                            let gy = Double(Int(lumaBase[row + width + x]) - Int(lumaBase[row - width + x]))
+                            sumGrad += abs(gx) + abs(gy)
+                            count += 1
+                            x += 2
+                        }
+                        y += 2
+                    }
+                    if count > 0 {
+                        let meanGrad = sumGrad / Double(count)
+                        // Empirically map typical LiveView JPEG edge gradient (0...38) to 0...100
+                        sharpnessOut = Float(min(100.0, max(0.0, (meanGrad / 36.0) * 100.0)))
+                    }
+                }
+
+                // 3. Fast unchecked-pointer Focus Peaking overlay (bright red in BGRX order)
                 if enableFocusPeaking {
                     let threshold = 42
                     for y in 1..<(height - 1) {
@@ -144,7 +180,7 @@ final class LiveViewProcessor {
         }
 
         let finalImage = outputCG.map { UIImage(cgImage: $0) } ?? baseImage
-        return LiveViewAnalysis(image: finalImage, histogramBins: histOut)
+        return LiveViewAnalysis(image: finalImage, histogramBins: histOut, sharpnessScore: sharpnessOut)
     }
 }
 #endif

@@ -7,6 +7,9 @@ import SonyProtocolCore
 private struct LiveViewOverlayFlags: Sendable {
     var showHistogram: Bool
     var showFocusPeaking: Bool
+    var thermalSaverMode: Bool
+    var enableSharpnessMeter: Bool
+    var focusROI: CGPoint
 }
 
 /// Isolated 30fps display state so updating viewfinder frames never re-evaluates
@@ -15,11 +18,15 @@ private struct LiveViewOverlayFlags: Sendable {
 final class LiveViewModel: ObservableObject {
     @Published var image: UIImage?
     @Published var histogramBins: [Float]?
+    @Published var sharpnessScore: Float?
+    @Published var peakSharpness: Float = 0
     @Published var fps: Double = 0
 
     func clear() {
         image = nil
         histogramBins = nil
+        sharpnessScore = nil
+        peakSharpness = 0
         fps = 0
     }
 }
@@ -34,11 +41,16 @@ private enum CaptureMode: String, CaseIterable {
 /// - Floating HUD toggles (Histogram / Focus Peaking / MF step bar)
 /// - Classic circular shutter / REC button with haptic feedback & auto live-view
 struct RemoteControlView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @Namespace private var modeSwitchNS
+
     let client: (any SonyCameraClient)?
     let deviceModel: String
     let accessMode: CameraAccessMode
     let autoStartLiveView: Bool
     let directShutter: Bool
+    let isActiveTab: Bool
     @Binding var statusText: String
 
     // LiveView & overlays (30fps image/histogram/fps isolated in LiveViewModel)
@@ -49,13 +61,25 @@ struct RemoteControlView: View {
     @State private var liveViewDecoderTask: Task<Void, Never>?
     @State private var liveViewStream: SonyLiveViewStream?
     @State private var liveViewSessionToken: UUID = UUID()
+    @AppStorage(AppPrefs.thermalSaverMode) private var thermalSaverMode: Bool = false
+    @AppStorage(AppPrefs.autoPauseLiveViewOnIdle) private var autoPauseLiveViewOnIdle: Bool = true
+    @State private var isLiveViewIdleSleeping: Bool = false
+    @State private var idleSleepTask: Task<Void, Never>?
     @State private var overlayFlagsLock = OSAllocatedUnfairLock(
-        initialState: LiveViewOverlayFlags(showHistogram: true, showFocusPeaking: false)
+        initialState: LiveViewOverlayFlags(
+            showHistogram: true,
+            showFocusPeaking: false,
+            thermalSaverMode: false,
+            enableSharpnessMeter: false,
+            focusROI: CGPoint(x: 0.5, y: 0.5)
+        )
     )
     @State private var showHistogram: Bool = true
     @State private var showFocusPeaking: Bool = false
     @State private var showMFBar: Bool = false
+    @State private var mfBarCollapsed: Bool = false
     @State private var focusNormalizedPoint: CGPoint?
+    @State private var lastFocusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @State private var focusBoxColor: Color = AppleTheme.cameraGold
     @State private var focusToken: UUID = UUID()
     @State private var isAFHeld: Bool = false
@@ -66,11 +90,18 @@ struct RemoteControlView: View {
     @State private var liveViewReconnectTask: Task<Void, Never>?
     @State private var liveViewReconnectAttempts: Int = 0
 
-    // Viewfinder magnification (1x ... 5x) for precise focus checking & Touch AF
+    // Viewfinder magnification (1x ... 5x) & Sony-style Focus Assist scrubbing
     @State private var vfZoomScale: CGFloat = 1.0
     @State private var vfLastZoomScale: CGFloat = 1.0
     @State private var vfPanOffset: CGSize = .zero
     @State private var vfLastPanOffset: CGSize = .zero
+    @State private var vfContainerSize: CGSize = .zero
+    @State private var isFocusScrubbing: Bool = false
+    @State private var focusDriveGear: Int16 = 0 // Official Sony 0xD2D1 gears: -7, -3, -1, 0, +1, +3, +7
+    @State private var focusThumbNormX: CGFloat = 0.5 // Visual thumb position while dragging
+    @State private var focusDriveTask: Task<Void, Never>?
+    @State private var focusScrubDidAutoZoom: Bool = false
+    @State private var focusAutoZoomResetTask: Task<Void, Never>?
 
     // Pure App-side self-timer (0 = off, 2/5/10s — never modifies camera drive mode)
     @State private var selfTimerSeconds: Int = 0
@@ -86,6 +117,9 @@ struct RemoteControlView: View {
     // Shutter / Video / Intervalometer
     @State private var captureMode: CaptureMode = .photo
     @State private var isBusy: Bool = false
+    @State private var isBurstShooting: Bool = false
+    @State private var isShutterPressed: Bool = false
+    @State private var burstArmTask: Task<Void, Never>?
     @State private var showShutterConfirm: Bool = false
     @State private var isRecordingVideo: Bool = false
     @State private var recordingSeconds: Int = 0
@@ -105,10 +139,21 @@ struct RemoteControlView: View {
         .focusMode, .focusArea, .driveMode, .shutterSpeed, .fNumber, .iso, .exposureBias, .whiteBalance, .creativeLook
     ]
 
+    private var isDMFMode: Bool {
+        guard let fm = properties[SonyPropertyCode.focusMode.rawValue]?.currentInt else { return false }
+        return UInt16(truncatingIfNeeded: fm) == 0x8005
+    }
+
     private var isCameraInMF: Bool {
         guard let fm = properties[SonyPropertyCode.focusMode.rawValue]?.currentInt else { return false }
         let raw = UInt16(truncatingIfNeeded: fm)
         return raw == 0x0001 || raw == 0x8005 // MF or DMF
+    }
+
+    private var isContinuousDriveMode: Bool {
+        guard let dm = properties[SonyPropertyCode.driveMode.rawValue]?.currentInt else { return false }
+        let raw = UInt32(truncatingIfNeeded: dm)
+        return raw >= 0x0001_0001 && raw <= 0x0001_0005
     }
 
     private var isTransferOnly: Bool {
@@ -119,39 +164,13 @@ struct RemoteControlView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            VStack(spacing: 10) {
-                // 1. Top compact monitor status bar
-                topMonitorBar
-
-                // 2. Viewfinder with floating HUD & Touch AF
-                viewfinderCanvas
-
-                // 3. Inline non-blocking parameter picker OR MF step bar
-                if let code = activeInlinePropCode, let prop = resolvedProperty(forRawCode: code), prop.isInteractive {
-                    inlinePropertyWheel(for: prop)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else if showMFBar || isCameraInMF {
-                    manualFocusStrip
-                        .transition(.opacity)
-                }
-
-                // 4. Compact horizontal exposure & filter readout bar
-                exposureStrip
-
-                Spacer(minLength: 4)
-
-                // 5. Subtle status toast line
-                Text(statusText)
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.65))
-                    .lineLimit(1)
-                    .padding(.horizontal)
-
-                // 6. Classic bottom shutter deck (zero scroll, thumb-friendly)
-                shutterDeck
+            if horizontalSizeClass == .regular {
+                iPadMonitorLayout
+                    .disabled(isTransferOnly)
+            } else {
+                compactMonitorLayout
+                    .disabled(isTransferOnly)
             }
-            .padding(.bottom, 10)
-            .disabled(isTransferOnly)
 
             if isTransferOnly {
                 transferOnlyNotice
@@ -168,7 +187,7 @@ struct RemoteControlView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将发送一次 S1/S2 快门序列（0x9207）。可在“设置”中开启点击快门直拍。")
+            Text("将自动对焦并拍摄一张照片。可在「设置」中开启点击快门直接拍摄。")
         }
         .sheet(isPresented: $showIntervalSheet) {
             intervalConfigSheet
@@ -182,27 +201,50 @@ struct RemoteControlView: View {
             Text(recordingErrorAlert ?? "")
         }
         .onAppear {
-            isViewVisible = true
-            guard client != nil, !isTransferOnly else { return }
+            isViewVisible = isActiveTab
+            guard isActiveTab, client != nil, !isTransferOnly else { return }
             Task {
                 await refreshProperties()
-                if autoStartLiveView && !isLiveViewRunning && !userStoppedLiveView && isViewVisible {
+                if autoStartLiveView && !isLiveViewRunning && !userStoppedLiveView && isViewVisible && isActiveTab {
                     await startLiveView()
                 }
             }
         }
         .onDisappear {
-            isViewVisible = false
-            liveViewReconnectTask?.cancel()
-            liveViewReconnectTask = nil
-            selfTimerTask?.cancel()
-            selfTimerTask = nil
-            selfTimerRemaining = 0
-            if isAFHeld {
-                isAFHeld = false
-                Task { try? await client?.setAutofocusHold(false) }
+            suspendRemoteActivities()
+        }
+        .onChange(of: isActiveTab) { active in
+            if active {
+                isViewVisible = true
+                guard client != nil, !isTransferOnly else { return }
+                Task {
+                    await refreshProperties()
+                    if autoStartLiveView && !isLiveViewRunning && !userStoppedLiveView && isActiveTab {
+                        await startLiveView()
+                    }
+                }
+            } else {
+                suspendRemoteActivities()
             }
-            Task { await stopLiveView(userInitiated: false) }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                suspendRemoteActivities()
+            }
+        }
+        .onChange(of: thermalSaverMode) { enabled in
+            overlayFlagsLock.withLock { $0.thermalSaverMode = enabled }
+        }
+        .onChange(of: showMFBar) { _ in syncSharpnessMeterFlag() }
+        .onChange(of: vfZoomScale > 1.05) { _ in syncSharpnessMeterFlag() }
+        .onChange(of: properties[SonyPropertyCode.focusMode.rawValue]?.currentInt) { _ in syncSharpnessMeterFlag() }
+        .onChange(of: autoPauseLiveViewOnIdle) { enabled in
+            if enabled && isLiveViewRunning {
+                scheduleIdleLiveViewSleep()
+            } else {
+                idleSleepTask?.cancel()
+                idleSleepTask = nil
+            }
         }
         .onChange(of: client == nil) { isDisconnected in
             if isDisconnected {
@@ -232,6 +274,105 @@ struct RemoteControlView: View {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: - Responsive Layouts (iPhone Compact vs iPadOS Pro Monitor)
+
+    private var compactMonitorLayout: some View {
+        VStack(spacing: 10) {
+            topMonitorBar
+            viewfinderCanvas
+
+            if let code = activeInlinePropCode, let prop = resolvedProperty(forRawCode: code), prop.isInteractive {
+                inlinePropertyWheel(for: prop)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if showMFBar || (isCameraInMF && !mfBarCollapsed) {
+                manualFocusStrip
+                    .transition(.opacity)
+            }
+
+            exposureStrip
+            Spacer(minLength: 4)
+
+            Text(statusText)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.65))
+                .lineLimit(1)
+                .padding(.horizontal)
+
+            shutterDeck
+        }
+        .padding(.bottom, 10)
+    }
+
+    private var iPadMonitorLayout: some View {
+        HStack(spacing: 0) {
+            // Left: Expansive pro field monitor
+            VStack(spacing: 10) {
+                topMonitorBar
+                Spacer(minLength: 0)
+                viewfinderCanvas
+                Spacer(minLength: 0)
+                Text(statusText)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .lineLimit(1)
+                    .padding(.bottom, 12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Rectangle()
+                .fill(AppleTheme.darkHairline)
+                .frame(width: 0.5)
+
+            // Right: Dedicated 330pt pro camera control deck
+            VStack(spacing: 14) {
+                // 3-column exposure & look grid (all 9 settings visible at a glance)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                    ForEach(exposedPropCodes, id: \.rawValue) { propCode in
+                        let prop = resolvedProperty(for: propCode)
+                        let blockedReason = unavailableReason(for: propCode, prop: prop)
+                        let isEnabled = (blockedReason == nil)
+                        let isActive = isEnabled && (activeInlinePropCode == propCode.rawValue)
+                        Button {
+                            handlePropertyButtonTap(propCode: propCode, prop: prop, isActive: isActive, blockedReason: blockedReason)
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text(localizedPropName(propCode))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(isActive ? .black.opacity(0.75) : .white.opacity(isEnabled ? 0.65 : 0.35))
+                                Text(isEnabled ? (prop?.formattedCurrentValue() ?? "--") : (captureMode == .video && propCode == .driveMode ? "不可用" : (prop?.formattedCurrentValue() ?? "--")))
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(isActive ? .black : (isEnabled ? .white : .white.opacity(0.32)))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .padding(.horizontal, 4)
+                            .background(isActive ? AppleTheme.cameraGold : (isEnabled ? AppleTheme.studioChip : Color.white.opacity(0.04)))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .opacity(isEnabled ? 1.0 : 0.6)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(client == nil)
+                    }
+                }
+                .padding(.horizontal, 14)
+
+                if let code = activeInlinePropCode, let prop = resolvedProperty(forRawCode: code), prop.isInteractive {
+                    inlinePropertyWheel(for: prop)
+                } else if showMFBar || (isCameraInMF && !mfBarCollapsed) {
+                    manualFocusStrip
+                }
+
+                Spacer(minLength: 8)
+                shutterDeck
+            }
+            .padding(.vertical, 16)
+            .frame(width: 330)
+            .background(AppleTheme.studioDeck)
         }
     }
 
@@ -306,41 +447,60 @@ struct RemoteControlView: View {
         let isExpandedSpot: Bool
     }
 
+    /// Maps Sony Focus Area (0xD22C) to true-to-camera focus box proportions,
+    /// compensating for viewfinder digital zoom so the overlay never balloons and blocks detail inspection.
     private func focusBoxSpec(in size: CGSize) -> FocusBoxSpec {
         let areaRaw = UInt16(truncatingIfNeeded: properties[SonyPropertyCode.focusArea.rawValue]?.currentInt ?? 0x0102)
         let h = max(size.height, 180)
+        // Counter-scale during digital magnification so the focus box stays crisp & unobtrusive when zoomed 2x-5x.
+        let zoomComp = 1.0 / max(1.0, vfZoomScale)
+        let s: (CGFloat, CGFloat, Bool, Bool)
         switch areaRaw {
+        case 0x0105: // 点: 超小(XS)
+            s = (0.042, 0.042, false, false)
         case 0x0101: // 点: 小(S)
-            return FocusBoxSpec(width: h * 0.11, height: h * 0.11, isTracking: false, isExpandedSpot: false)
+            s = (0.062, 0.062, false, false)
         case 0x0102: // 点: 中(M)
-            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: false, isExpandedSpot: false)
+            s = (0.105, 0.105, false, false)
         case 0x0103: // 点: 大(L)
-            return FocusBoxSpec(width: h * 0.30, height: h * 0.30, isTracking: false, isExpandedSpot: false)
+            s = (0.165, 0.165, false, false)
+        case 0x0106: // 点: XL
+            s = (0.23, 0.23, false, false)
         case 0x0104: // 扩展点
-            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: false, isExpandedSpot: true)
+            s = (0.105, 0.105, false, true)
         case 0x0002: // 区
-            return FocusBoxSpec(width: h * 0.46, height: h * 0.34, isTracking: false, isExpandedSpot: false)
+            s = (0.36, 0.26, false, false)
         case 0x0001: // 广域
-            return FocusBoxSpec(width: h * 0.64, height: h * 0.44, isTracking: false, isExpandedSpot: false)
+            s = (0.56, 0.38, false, false)
         case 0x0003: // 中间固定
-            return FocusBoxSpec(width: h * 0.21, height: h * 0.21, isTracking: false, isExpandedSpot: false)
+            s = (0.12, 0.12, false, false)
+        case 0x0208: // 跟踪: 点XS
+            s = (0.042, 0.042, true, false)
         case 0x0204: // 跟踪: 点S
-            return FocusBoxSpec(width: h * 0.11, height: h * 0.11, isTracking: true, isExpandedSpot: false)
+            s = (0.062, 0.062, true, false)
         case 0x0205: // 跟踪: 点M
-            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: true, isExpandedSpot: false)
+            s = (0.105, 0.105, true, false)
         case 0x0206: // 跟踪: 点L
-            return FocusBoxSpec(width: h * 0.30, height: h * 0.30, isTracking: true, isExpandedSpot: false)
+            s = (0.165, 0.165, true, false)
+        case 0x0209: // 跟踪: 点XL
+            s = (0.23, 0.23, true, false)
         case 0x0207: // 跟踪: 扩展点
-            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: true, isExpandedSpot: true)
+            s = (0.105, 0.105, true, true)
         case 0x0202: // 跟踪: 区
-            return FocusBoxSpec(width: h * 0.46, height: h * 0.34, isTracking: true, isExpandedSpot: false)
+            s = (0.36, 0.26, true, false)
         case 0x0201: // 跟踪: 广域
-            return FocusBoxSpec(width: h * 0.64, height: h * 0.44, isTracking: true, isExpandedSpot: false)
+            s = (0.56, 0.38, true, false)
         case 0x0203: // 跟踪: 中间
-            return FocusBoxSpec(width: h * 0.21, height: h * 0.21, isTracking: true, isExpandedSpot: false)
+            s = (0.12, 0.12, true, false)
         default:
-            return FocusBoxSpec(width: h * 0.19, height: h * 0.19, isTracking: false, isExpandedSpot: false)
+            s = (0.105, 0.105, false, false)
         }
+        return FocusBoxSpec(
+            width: h * s.0 * zoomComp,
+            height: h * s.1 * zoomComp,
+            isTracking: s.2,
+            isExpandedSpot: s.3
+        )
     }
 
     private func clampedViewfinderPan(_ proposed: CGSize, in size: CGSize, scale: CGFloat) -> CGSize {
@@ -352,14 +512,62 @@ struct RemoteControlView: View {
         )
     }
 
+    private func syncSharpnessMeterFlag() {
+        let active = showMFBar || isCameraInMF || vfZoomScale > 1.05
+        let roi = lastFocusPoint
+        overlayFlagsLock.withLock {
+            $0.enableSharpnessMeter = active
+            $0.focusROI = roi
+        }
+    }
+
+    /// Magnifies the viewfinder centered directly on `lastFocusPoint` (Sony MF Assist style).
+    private func zoomToFocusPoint(scale: CGFloat) {
+        let size = vfContainerSize
+        guard size.width > 1, size.height > 1 else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                vfZoomScale = scale
+                vfLastZoomScale = scale
+            }
+            return
+        }
+        let imgRect = fittedLiveViewRect(in: size)
+        let px = imgRect.minX + lastFocusPoint.x * imgRect.width
+        let py = imgRect.minY + lastFocusPoint.y * imgRect.height
+        let proposed = CGSize(
+            width: -(px - size.width / 2) * scale,
+            height: -(py - size.height / 2) * scale
+        )
+        let clamped = clampedViewfinderPan(proposed, in: size, scale: scale)
+        withAnimation(.easeOut(duration: 0.22)) {
+            vfZoomScale = scale
+            vfLastZoomScale = scale
+            vfPanOffset = clamped
+            vfLastPanOffset = clamped
+        }
+        syncSharpnessMeterFlag()
+    }
+
     private func resetViewfinderZoom() {
+        focusAutoZoomResetTask?.cancel()
+        focusAutoZoomResetTask = nil
+        focusDriveTask?.cancel()
+        focusDriveTask = nil
+        isFocusScrubbing = false
+        focusDriveGear = 0
+        focusThumbNormX = 0.5
+        focusScrubDidAutoZoom = false
         vfZoomScale = 1.0
         vfLastZoomScale = 1.0
         vfPanOffset = .zero
         vfLastPanOffset = .zero
+        syncSharpnessMeterFlag()
     }
 
     private func cycleViewfinderZoom() {
+        focusAutoZoomResetTask?.cancel()
+        focusAutoZoomResetTask = nil
+        focusScrubDidAutoZoom = false
         withAnimation(.easeInOut(duration: 0.2)) {
             if vfZoomScale < 1.5 {
                 vfZoomScale = 2.0
@@ -425,6 +633,29 @@ struct RemoteControlView: View {
                         isConnected: client != nil
                     )
 
+                    // Persistent focus target reticle when manually focusing or magnified so the user always sees the exact focus point
+                    if focusNormalizedPoint == nil && isLiveViewRunning && (showMFBar || isCameraInMF || vfZoomScale > 1.05) {
+                        let pt = CGPoint(
+                            x: imgRect.minX + lastFocusPoint.x * imgRect.width,
+                            y: imgRect.minY + lastFocusPoint.y * imgRect.height
+                        )
+                        let reticleSide = max(14 / vfZoomScale, min(spec.width, 26 / vfZoomScale))
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 2 / vfZoomScale)
+                                .stroke(AppleTheme.cameraGold.opacity(0.9), lineWidth: 1.4 / vfZoomScale)
+                                .frame(width: reticleSide, height: reticleSide)
+                            // Fine center crosshair
+                            Rectangle()
+                                .fill(AppleTheme.cameraGold.opacity(0.95))
+                                .frame(width: 8 / vfZoomScale, height: 1.0 / vfZoomScale)
+                            Rectangle()
+                                .fill(AppleTheme.cameraGold.opacity(0.95))
+                                .frame(width: 1.0 / vfZoomScale, height: 8 / vfZoomScale)
+                        }
+                        .position(pt)
+                        .allowsHitTesting(false)
+                    }
+
                     if let norm = focusNormalizedPoint {
                         let pt = CGPoint(
                             x: imgRect.minX + norm.x * imgRect.width,
@@ -453,6 +684,37 @@ struct RemoteControlView: View {
                 .offset(vfPanOffset)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
 
+                // Idle power-save sleep overlay: tap anywhere on viewfinder to wake LiveView instantly
+                if isLiveViewIdleSleeping && !isLiveViewRunning && client != nil {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(Color.black.opacity(0.45))
+                        VStack(spacing: 8) {
+                            Image(systemName: "moon.zzz.fill")
+                                .font(.title2)
+                                .foregroundStyle(AppleTheme.cameraGold)
+                            Text("取景已休眠以省电")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Text("轻点画面立即恢复实时取景")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
+                        .background(.ultraThinMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        isLiveViewIdleSleeping = false
+                        userStoppedLiveView = false
+                        Task { await startLiveView() }
+                    }
+                    .transition(.opacity)
+                }
+
                 // Crisp 120ms shutter flash confirmation
                 if showShutterFlash {
                     RoundedRectangle(cornerRadius: 12)
@@ -471,26 +733,9 @@ struct RemoteControlView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Floating HUD overlays
+                // Floating HUD overlays (distilled: max 3 pills top-right, live badges bottom-left, histogram bottom-right)
                 VStack {
                     HStack(spacing: 6) {
-                        if isRecordingVideo {
-                            HStack(spacing: 5) {
-                                Circle().fill(Color.red).frame(width: 8, height: 8)
-                                Text("REC \(formatDuration(recordingSeconds))")
-                                    .font(.caption2.monospacedDigit().bold())
-                                    .foregroundStyle(.white)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.75))
-                            .clipShape(Capsule())
-                        }
-                        if hasTouchTracking {
-                            hudPill("取消追踪", active: true, activeColor: AppleTheme.cameraGold) {
-                                Task { await performCancelTouchTracking() }
-                            }
-                        }
                         Spacer()
                         hudPill(
                             vfZoomScale > 1.05 ? String(format: "%.1f×", vfZoomScale) : "放大",
@@ -502,42 +747,129 @@ struct RemoteControlView: View {
                         hudPill("人眼锁", active: isAFHeld, activeColor: .green) {
                             Task { await toggleAFHold() }
                         }
-                        hudPill("直方图", active: showHistogram, activeColor: .blue) {
-                            showHistogram.toggle()
-                            overlayFlagsLock.withLock { $0.showHistogram = showHistogram }
-                        }
-                        hudPill("峰值", active: showFocusPeaking, activeColor: .red) {
-                            showFocusPeaking.toggle()
-                            overlayFlagsLock.withLock { $0.showFocusPeaking = showFocusPeaking }
-                        }
-                        hudPill("MF", active: showMFBar || isCameraInMF, activeColor: AppleTheme.cameraGold) {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                activeInlinePropCode = nil
-                                showMFBar.toggle()
+                        Menu {
+                            Button {
+                                showHistogram.toggle()
+                                overlayFlagsLock.withLock { $0.showHistogram = showHistogram }
+                            } label: {
+                                Label(showHistogram ? "隐藏直方图" : "显示直方图", systemImage: "chart.bar.xaxis")
                             }
+                            Button {
+                                showFocusPeaking.toggle()
+                                overlayFlagsLock.withLock { $0.showFocusPeaking = showFocusPeaking }
+                            } label: {
+                                Label(showFocusPeaking ? "关闭对焦峰值" : "开启对焦峰值", systemImage: "sparkles")
+                            }
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    activeInlinePropCode = nil
+                                    let currentlyVisible = showMFBar || (isCameraInMF && !mfBarCollapsed)
+                                    if currentlyVisible {
+                                        showMFBar = false
+                                        mfBarCollapsed = true
+                                    } else {
+                                        showMFBar = true
+                                        mfBarCollapsed = false
+                                    }
+                                }
+                            } label: {
+                                let currentlyVisible = showMFBar || (isCameraInMF && !mfBarCollapsed)
+                                Label(currentlyVisible ? "隐藏手动调焦条" : "显示手动调焦条 (MF)", systemImage: "scope")
+                            }
+                            Divider()
+                            Button {
+                                autoPauseLiveViewOnIdle.toggle()
+                                statusText = autoPauseLiveViewOnIdle ? "已开启无操作 60 秒自动休眠取景" : "已关闭自动休眠取景"
+                            } label: {
+                                Label(
+                                    autoPauseLiveViewOnIdle ? "关闭无操作休眠取景" : "开启无操作休眠取景 (60s)",
+                                    systemImage: autoPauseLiveViewOnIdle ? "moon.zzz.fill" : "moon.zzz"
+                                )
+                            }
+                            Button {
+                                thermalSaverMode.toggle()
+                                overlayFlagsLock.withLock { $0.thermalSaverMode = thermalSaverMode }
+                                statusText = thermalSaverMode ? "已开启省电降温模式（18fps 温控）" : "已关闭省电降温模式（满帧流畅）"
+                            } label: {
+                                Label(
+                                    thermalSaverMode ? "关闭省电降温模式" : "开启省电降温模式",
+                                    systemImage: thermalSaverMode ? "leaf.fill" : "leaf"
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("辅助")
+                                if showFocusPeaking || showMFBar || thermalSaverMode {
+                                    Circle()
+                                        .fill(thermalSaverMode ? Color.green : AppleTheme.cameraGold)
+                                        .frame(width: 5, height: 5)
+                                }
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.black.opacity(0.62))
+                            .clipShape(Capsule())
                         }
                     }
                     .padding(8)
 
                     Spacer()
 
-                    if showHistogram && isLiveViewRunning {
-                        HStack {
-                            Spacer()
+                    HStack(alignment: .bottom) {
+                        HStack(spacing: 6) {
+                            if isRecordingVideo {
+                                HStack(spacing: 5) {
+                                    Circle().fill(Color.red).frame(width: 8, height: 8)
+                                    Text("REC \(formatDuration(recordingSeconds))")
+                                        .font(.caption2.monospacedDigit().bold())
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(.black.opacity(0.75))
+                                .clipShape(Capsule())
+                            }
+                            if hasTouchTracking {
+                                hudPill("取消追踪", active: true, activeColor: AppleTheme.cameraGold) {
+                                    Task { await performCancelTouchTracking() }
+                                }
+                            }
+                        }
+                        Spacer()
+                        if showHistogram && isLiveViewRunning {
                             LiveViewHistogramContainer(model: liveViewModel)
                                 .frame(width: 108, height: 44)
-                                .padding(8)
                         }
                     }
+                    .padding(8)
                 }
             }
+            .background(
+                Color.clear
+                    .onAppear { vfContainerSize = geo.size }
+                    .onChange(of: geo.size) { vfContainerSize = $0 }
+            )
             .contentShape(Rectangle())
             .gesture(
                 SpatialTapGesture()
                     .onEnded { value in
+                        registerRemoteInteraction()
                         guard client != nil, isLiveViewRunning, geo.size.width > 0, geo.size.height > 0,
                               let norm = normalizedSensorPoint(from: value.location, in: geo.size) else { return }
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        lastFocusPoint = norm
+                        liveViewModel.peakSharpness = 0
+                        syncSharpnessMeterFlag()
+                        // In pure MF mode, tapping moves the focus inspection point & re-centers magnified loupe without running AF
+                        if isCameraInMF && !isDMFMode {
+                            if vfZoomScale > 1.05 {
+                                zoomToFocusPoint(scale: vfZoomScale)
+                            }
+                            statusText = "已移动对焦参考点"
+                            return
+                        }
                         withAnimation(.easeOut(duration: 0.15)) {
                             focusNormalizedPoint = norm
                         }
@@ -595,6 +927,28 @@ struct RemoteControlView: View {
 
     // MARK: - 3. Inline Non-Blocking Parameter Wheel & MF Strip
 
+    /// Filters noisy esoteric bracketing codes out of the Drive Mode wheel (while always keeping the current value).
+    private func displayedValues(for prop: SonyDeviceProperty) -> [Int64] {
+        guard prop.code == SonyPropertyCode.driveMode.rawValue else {
+            return prop.settableValues
+        }
+        let commonDriveCodes: Set<UInt32> = [
+            0x0000_0001, // 单张拍摄
+            0x0001_0001, // 连拍: Hi+
+            0x0001_0002, // 连拍: Hi
+            0x0001_0003, // 连拍: Mid
+            0x0001_0004, // 连拍: Lo
+            0x0001_0005, // 单张连拍
+            0x0000_8005, // 自拍 2s
+            0x0000_8007, // 自拍 5s
+            0x0000_8004  // 自拍 10s
+        ]
+        let filtered = prop.settableValues.filter { val in
+            val == prop.currentInt || commonDriveCodes.contains(UInt32(truncatingIfNeeded: val))
+        }
+        return filtered.isEmpty ? prop.settableValues : filtered
+    }
+
     private func inlinePropertyWheel(for prop: SonyDeviceProperty) -> some View {
         let title = SonyPropertyCode(rawValue: prop.code).map(localizedPropName) ?? ""
         return VStack(spacing: 6) {
@@ -616,7 +970,7 @@ struct RemoteControlView: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(prop.settableValues, id: \.self) { val in
+                        ForEach(displayedValues(for: prop), id: \.self) { val in
                             let selected = (val == prop.currentInt)
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -648,24 +1002,333 @@ struct RemoteControlView: View {
         .padding(.horizontal, 10)
     }
 
+    /// Sony-style Focus Scrubbing Wheel + Auto-Magnify Loupe + Focus Peaking + Real-time Sharpness Meter.
+    @ViewBuilder
     private var manualFocusStrip: some View {
-        HStack(spacing: 6) {
-            Text("MF")
-                .font(.caption2.bold())
-                .foregroundStyle(AppleTheme.cameraGold)
-                .padding(.trailing, 2)
-            mfStepButton("近<<<", steps: -7)
-            mfStepButton("近<<", steps: -3)
-            mfStepButton("近<", steps: -1)
-            mfStepButton("远>", steps: 1)
-            mfStepButton("远>>", steps: 3)
-            mfStepButton("远>>>", steps: 7)
+        if isDMFMode {
+            // Sony PTP/IP 0xD2D1 manual focus drive is firmware-gated to pure MF (0x0001); in DMF, S1 triggers Eye AF.
+            HStack(spacing: 8) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    let prop = resolvedProperty(for: .focusMode)
+                    let reason = unavailableReason(for: .focusMode, prop: prop)
+                    handlePropertyButtonTap(propCode: .focusMode, prop: prop, isActive: false, blockedReason: reason)
+                } label: {
+                    HStack(spacing: 2) {
+                        Text("DMF")
+                            .font(.system(size: 10, weight: .bold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(AppleTheme.cameraGold)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Text("索尼远程调焦仅支持 MF 模式")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    if let prop = resolvedProperty(for: .focusMode) {
+                        Task { await writeProperty(prop, value: 0x0001) }
+                    }
+                } label: {
+                    Text("切到 MF")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(AppleTheme.cameraGold)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(client == nil)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showMFBar = false
+                        mfBarCollapsed = true
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color(white: 0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 10)
+        } else {
+        VStack(spacing: 7) {
+            // Top bar: Mode badge (tappable to switch DMF/MF/AF) + Magnify Loupe + Focus Peaking + Sharpness + Close
+            HStack(spacing: 6) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    let prop = resolvedProperty(for: .focusMode)
+                    let reason = unavailableReason(for: .focusMode, prop: prop)
+                    handlePropertyButtonTap(propCode: .focusMode, prop: prop, isActive: false, blockedReason: reason)
+                } label: {
+                    HStack(spacing: 2) {
+                        Text(isDMFMode ? "DMF" : "MF")
+                            .font(.system(size: 10, weight: .bold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(AppleTheme.cameraGold)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    if vfZoomScale > 1.05 {
+                        withAnimation(.easeOut(duration: 0.2)) { resetViewfinderZoom() }
+                    } else {
+                        focusAutoZoomResetTask?.cancel()
+                        focusScrubDidAutoZoom = false
+                        liveViewModel.peakSharpness = 0
+                        zoomToFocusPoint(scale: 3.5)
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: vfZoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(vfZoomScale > 1.05 ? "退出放大" : "放大对焦")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(vfZoomScale > 1.05 ? .black : .white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(vfZoomScale > 1.05 ? AppleTheme.cameraGold : Color(white: 0.22))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showFocusPeaking.toggle()
+                    overlayFlagsLock.withLock { $0.showFocusPeaking = showFocusPeaking }
+                } label: {
+                    Text("峰值")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(showFocusPeaking ? .white : .white.opacity(0.75))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(showFocusPeaking ? Color.red.opacity(0.85) : Color(white: 0.22))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                LiveViewSharpnessMeterView(model: liveViewModel)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    if isAFHeld, let client {
+                        isAFHeld = false
+                        Task { try? await client.setAutofocusHold(false) }
+                    }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showMFBar = false
+                        mfBarCollapsed = true
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Bottom bar: Sony 3-speed continuous focus rocker (Left = Near, Right = Far; distance from center = speed)
+            HStack(spacing: 8) {
+                mfStepButton("近 −", steps: -1)
+
+                GeometryReader { rulerGeo in
+                    let trackW = max(1, rulerGeo.size.width)
+                    let centerX = trackW * 0.5
+                    let thumbX = max(14, min(trackW - 14, focusThumbNormX * trackW))
+
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color(white: 0.17))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(isFocusScrubbing ? AppleTheme.cameraGold.opacity(0.85) : Color.white.opacity(0.10), lineWidth: 1)
+                            )
+
+                        // Speed zone ticks: <<< << < | > >> >>>
+                        HStack {
+                            Text("<<<")
+                                .foregroundStyle(focusDriveGear == -7 ? AppleTheme.cameraGold : .white.opacity(0.35))
+                            Spacer()
+                            Text("<<")
+                                .foregroundStyle(focusDriveGear == -3 ? AppleTheme.cameraGold : .white.opacity(0.30))
+                            Spacer()
+                            Text("<")
+                                .foregroundStyle(focusDriveGear == -1 ? AppleTheme.cameraGold : .white.opacity(0.28))
+                            Spacer()
+                            Rectangle()
+                                .fill(Color.white.opacity(0.35))
+                                .frame(width: 1.5, height: 14)
+                            Spacer()
+                            Text(">")
+                                .foregroundStyle(focusDriveGear == 1 ? AppleTheme.cameraGold : .white.opacity(0.28))
+                            Spacer()
+                            Text(">>")
+                                .foregroundStyle(focusDriveGear == 3 ? AppleTheme.cameraGold : .white.opacity(0.30))
+                            Spacer()
+                            Text(">>>")
+                                .foregroundStyle(focusDriveGear == 7 ? AppleTheme.cameraGold : .white.opacity(0.35))
+                        }
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .padding(.horizontal, 10)
+
+                        // Active drag bar from center to finger
+                        if isFocusScrubbing && abs(thumbX - centerX) > 3 {
+                            let x0 = min(centerX, thumbX)
+                            let w = abs(thumbX - centerX)
+                            Capsule()
+                                .fill(AppleTheme.cameraGold.opacity(0.35))
+                                .frame(width: w, height: 6)
+                                .position(x: x0 + w / 2, y: 16)
+                        }
+
+                        // Tactile thumb knob
+                        Circle()
+                            .fill(isFocusScrubbing ? AppleTheme.cameraGold : Color.white.opacity(0.85))
+                            .frame(width: 20, height: 20)
+                            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                            .position(x: isFocusScrubbing ? thumbX : centerX, y: 16)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                handleFocusSliderChanged(locationX: value.location.x, trackWidth: trackW)
+                            }
+                            .onEnded { _ in
+                                handleFocusSliderEnded()
+                            }
+                    )
+                }
+                .frame(height: 32)
+
+                mfStepButton("远 +", steps: 1)
+            }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.vertical, 8)
         .background(Color(white: 0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
         .padding(.horizontal, 10)
+        }
+    }
+
+    private func handleFocusSliderChanged(locationX: CGFloat, trackWidth: CGFloat) {
+        guard client != nil else { return }
+        registerRemoteInteraction()
+        let normX = min(1.0, max(0.0, locationX / max(1, trackWidth)))
+        focusThumbNormX = normX
+
+        // Map signed offset from center (-1.0 ... +1.0) to official Sony 0xD2D1 gears (-7, -3, -1, 0, +1, +3, +7)
+        let signed = (normX - 0.5) * 2.0 // -1 (far left) ... +1 (far right)
+        let absS = abs(signed)
+        let newGear: Int16
+        if absS < 0.08 {
+            newGear = 0
+        } else if absS < 0.36 {
+            newGear = signed < 0 ? -1 : 1
+        } else if absS < 0.68 {
+            newGear = signed < 0 ? -3 : 3
+        } else {
+            newGear = signed < 0 ? -7 : 7
+        }
+
+        if newGear != focusDriveGear {
+            focusDriveGear = newGear
+            UISelectionFeedbackGenerator().selectionChanged()
+        }
+
+        if !isFocusScrubbing {
+            isFocusScrubbing = true
+            focusAutoZoomResetTask?.cancel()
+            focusAutoZoomResetTask = nil
+            liveViewModel.peakSharpness = 0
+            if vfZoomScale <= 1.05 {
+                focusScrubDidAutoZoom = true
+                zoomToFocusPoint(scale: 3.5)
+            }
+            startContinuousFocusDriveLoop()
+        }
+    }
+
+    private func startContinuousFocusDriveLoop() {
+        focusDriveTask?.cancel()
+        focusDriveTask = Task { @MainActor in
+            while !Task.isCancelled && isFocusScrubbing {
+                let gear = focusDriveGear
+                if gear != 0, let client {
+                    let speedLabel: String
+                    switch abs(gear) {
+                    case 7:  speedLabel = "高速"
+                    case 3:  speedLabel = "中速"
+                    default: speedLabel = "微调"
+                    }
+                    let dir = gear < 0 ? "近焦" : "望远"
+                    do {
+                        try await client.adjustManualFocus(steps: gear)
+                        statusText = "手动调焦 \(dir)（\(speedLabel)）"
+                    } catch {
+                        statusText = "调焦失败：\(error.localizedDescription)"
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 85_000_000)
+            }
+        }
+    }
+
+    private func handleFocusSliderEnded() {
+        isFocusScrubbing = false
+        focusDriveGear = 0
+        focusDriveTask?.cancel()
+        focusDriveTask = nil
+        withAnimation(.easeOut(duration: 0.16)) {
+            focusThumbNormX = 0.5
+        }
+        // Hold auto-magnified view for 2.5s so user can inspect sharpness, then smoothly return to 1x
+        if focusScrubDidAutoZoom {
+            focusAutoZoomResetTask?.cancel()
+            focusAutoZoomResetTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled, !isFocusScrubbing, focusScrubDidAutoZoom else { return }
+                withAnimation(.easeOut(duration: 0.25)) {
+                    resetViewfinderZoom()
+                }
+            }
+        }
     }
 
     private func mfStepButton(_ label: String, steps: Int16) -> some View {
@@ -676,11 +1339,11 @@ struct RemoteControlView: View {
             Text(label)
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
+                .frame(width: 40, height: 32)
                 .background(Color(white: 0.22))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
         }
+        .buttonStyle(.plain)
         .disabled(client == nil)
     }
 
@@ -703,34 +1366,53 @@ struct RemoteControlView: View {
         return properties[raw]
     }
 
+    /// Returns a clear photographer-friendly explanation when a parameter cannot be adjusted
+    /// in the current capture mode (e.g. Video mode) or camera exposure mode.
+    private func unavailableReason(for propCode: SonyPropertyCode, prop: SonyDeviceProperty?) -> String? {
+        let name = localizedPropName(propCode)
+        if captureMode == .video && propCode == .driveMode {
+            return "视频模式下不可调节「\(name)」"
+        }
+        guard let prop else {
+            return "正在同步「\(name)」参数，请稍候..."
+        }
+        if !prop.isInteractive {
+            if isRecordingVideo {
+                return "录像进行中无法修改「\(name)」"
+            }
+            return captureMode == .video
+                ? "当前视频/机身档位不支持远程调节「\(name)」"
+                : "当前机身档位（如自动挡）不支持远程调节「\(name)」"
+        }
+        return nil
+    }
+
     private var exposureStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(exposedPropCodes, id: \.rawValue) { propCode in
                     let prop = resolvedProperty(for: propCode)
-                    let isActive = (activeInlinePropCode == propCode.rawValue)
+                    let blockedReason = unavailableReason(for: propCode, prop: prop)
+                    let isEnabled = (blockedReason == nil)
+                    let isActive = isEnabled && (activeInlinePropCode == propCode.rawValue)
                     Button {
-                        if let prop, prop.isInteractive {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                activeInlinePropCode = isActive ? nil : propCode.rawValue
-                            }
-                        } else {
-                            Task { await refreshProperties() }
-                        }
+                        handlePropertyButtonTap(propCode: propCode, prop: prop, isActive: isActive, blockedReason: blockedReason)
                     } label: {
                         VStack(spacing: 2) {
                             Text(localizedPropName(propCode))
                                 .font(.system(size: 10))
-                                .foregroundStyle(isActive ? .black.opacity(0.75) : .white.opacity(0.6))
-                            Text(prop?.formattedCurrentValue() ?? "--")
+                                .foregroundStyle(isActive ? .black.opacity(0.75) : .white.opacity(isEnabled ? 0.65 : 0.35))
+                            Text(isEnabled ? (prop?.formattedCurrentValue() ?? "--") : (captureMode == .video && propCode == .driveMode ? "不可用" : (prop?.formattedCurrentValue() ?? "--")))
                                 .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(isActive ? .black : (prop?.isInteractive == true ? .white : .white.opacity(0.4)))
+                                .foregroundStyle(isActive ? .black : (isEnabled ? .white : .white.opacity(0.32)))
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 7)
-                        .background(isActive ? AppleTheme.cameraGold : Color(white: 0.15))
+                        .background(isActive ? AppleTheme.cameraGold : (isEnabled ? Color(white: 0.15) : Color(white: 0.10)))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .opacity(isEnabled ? 1.0 : 0.6)
                     }
+                    .buttonStyle(.plain)
                     .disabled(client == nil)
                 }
             }
@@ -741,25 +1423,62 @@ struct RemoteControlView: View {
     // MARK: - 6. Classic Camera Bottom Shutter Deck
 
     private var shutterDeck: some View {
-        VStack(spacing: 12) {
-            // Photo / Video Mode Switcher
-            HStack(spacing: 20) {
+        VStack(spacing: 14) {
+            // Tactile Apple Camera-style Photo / Video Segmented Pill Switcher
+            HStack(spacing: 4) {
                 ForEach(CaptureMode.allCases, id: \.rawValue) { mode in
+                    let isSelected = (captureMode == mode)
+                    let activeFill: Color = (mode == .video) ? Color.red : AppleTheme.cameraGold
+                    let activeFG: Color = (mode == .video) ? .white : .black
                     Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                        guard captureMode != mode else { return }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                             captureMode = mode
+                            if mode == .video && activeInlinePropCode == SonyPropertyCode.driveMode.rawValue {
+                                activeInlinePropCode = nil
+                            }
                         }
+                        statusText = (mode == .video) ? "已切换到视频模式（单拍/连拍与定时拍已置灰）" : "已切换到照片模式"
                     } label: {
-                        Text(mode.rawValue)
-                            .font(.caption.weight(captureMode == mode ? .bold : .medium))
-                            .foregroundStyle(captureMode == mode ? AppleTheme.cameraGold : .white.opacity(0.55))
+                        HStack(spacing: 6) {
+                            Image(systemName: mode == .photo ? "camera.fill" : "video.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(mode.rawValue)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(isSelected ? activeFG : .white.opacity(0.68))
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 9)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(activeFill)
+                                    .matchedGeometryEffect(id: "captureModePill", in: modeSwitchNS)
+                            }
+                        }
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .disabled(isRecordingVideo)
                 }
             }
+            .padding(4)
+            .background(Color.white.opacity(0.11))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.white.opacity(0.14), lineWidth: 0.5)
+            )
 
             HStack {
-                // Left: Pure App-side Timer / Intervalometer button
+                // Left: Pure App-side Timer / Intervalometer button (Photo mode only)
                 Button {
+                    if captureMode == .video {
+                        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                        statusText = "视频模式下不支持「定时/间隔拍摄」"
+                        return
+                    }
                     if intervalTask != nil {
                         stopIntervalometer()
                     } else {
@@ -770,18 +1489,20 @@ struct RemoteControlView: View {
                         Image(systemName: intervalTask != nil ? "stop.circle.fill" : "timer")
                             .font(.title2)
                             .foregroundStyle(
-                                (intervalTask != nil || selfTimerSeconds > 0)
-                                    ? AppleTheme.cameraGold
-                                    : .white.opacity(0.85)
+                                captureMode == .video
+                                    ? .white.opacity(0.28)
+                                    : ((intervalTask != nil || selfTimerSeconds > 0) ? AppleTheme.cameraGold : .white.opacity(0.85))
                             )
-                        Text(intervalTask != nil
-                             ? "\(intervalShotsDone)/\(intervalTotalShots == 0 ? "∞" : "\(intervalTotalShots)")"
-                             : (selfTimerSeconds > 0 ? "定时 \(selfTimerSeconds)s" : "定时/间隔"))
+                        Text(captureMode == .video
+                             ? "定时不可用"
+                             : (intervalTask != nil
+                                ? "\(intervalShotsDone)/\(intervalTotalShots == 0 ? "∞" : "\(intervalTotalShots)")"
+                                : (selfTimerSeconds > 0 ? "定时 \(selfTimerSeconds)s" : "定时/间隔")))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(
-                                (intervalTask != nil || selfTimerSeconds > 0)
-                                    ? AppleTheme.cameraGold
-                                    : .white.opacity(0.65)
+                                captureMode == .video
+                                    ? .white.opacity(0.28)
+                                    : ((intervalTask != nil || selfTimerSeconds > 0) ? AppleTheme.cameraGold : .white.opacity(0.65))
                             )
                     }
                     .frame(width: 68)
@@ -790,40 +1511,67 @@ struct RemoteControlView: View {
 
                 Spacer()
 
-                // Center: Classic Circular Shutter / Record Button
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    if captureMode == .video {
-                        Task { await toggleVideoRecording() }
-                    } else if directShutter {
-                        Task { await fireShutterOnce() }
-                    } else {
-                        showShutterConfirm = true
-                    }
-                } label: {
-                    ZStack {
-                        Circle()
-                            .stroke(Color.white, lineWidth: 4)
-                            .frame(width: 72, height: 72)
+                // Center: Classic Circular Shutter / Record Button (supports Press-and-Hold Burst in Continuous Drive Mode)
+                let shutterDisabled = (client == nil || (isBusy && !isBurstShooting) || (captureMode == .photo && intervalTask != nil))
+                ZStack {
+                    Circle()
+                        .stroke(isBurstShooting ? AppleTheme.cameraGold : Color.white, lineWidth: isBurstShooting ? 5 : 4)
+                        .frame(width: 72, height: 72)
 
-                        if captureMode == .video {
-                            if isRecordingVideo {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(Color.red)
-                                    .frame(width: 28, height: 28)
-                            } else {
-                                Circle()
-                                    .fill(Color.red)
-                                    .frame(width: 58, height: 58)
-                            }
+                    if captureMode == .video {
+                        if isRecordingVideo {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.red)
+                                .frame(width: 28, height: 28)
                         } else {
                             Circle()
-                                .fill(isBusy ? Color.white.opacity(0.5) : Color.white)
+                                .fill(Color.red)
                                 .frame(width: 58, height: 58)
                         }
+                    } else {
+                        Circle()
+                            .fill(isBurstShooting ? AppleTheme.cameraGold : (isBusy ? Color.white.opacity(0.5) : Color.white))
+                            .frame(width: isBurstShooting ? 52 : 58, height: isBurstShooting ? 52 : 58)
+                            .animation(.easeOut(duration: 0.12), value: isBurstShooting)
                     }
                 }
-                .disabled(client == nil || isBusy || (captureMode == .photo && intervalTask != nil))
+                .contentShape(Circle())
+                .opacity(shutterDisabled ? 0.45 : 1.0)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            guard !shutterDisabled, !isShutterPressed else { return }
+                            isShutterPressed = true
+                            guard captureMode == .photo, isContinuousDriveMode, selfTimerSeconds == 0 else { return }
+                            // Arm continuous burst after 350ms hold so normal taps never mis-enter burst
+                            burstArmTask?.cancel()
+                            burstArmTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 350_000_000)
+                                guard !Task.isCancelled, isShutterPressed, !isBurstShooting else { return }
+                                await startBurstShooting()
+                            }
+                        }
+                        .onEnded { _ in
+                            guard isShutterPressed else { return }
+                            isShutterPressed = false
+                            burstArmTask?.cancel()
+                            burstArmTask = nil
+
+                            if isBurstShooting {
+                                Task { await stopBurstShooting() }
+                                return
+                            }
+                            guard !shutterDisabled else { return }
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            if captureMode == .video {
+                                Task { await toggleVideoRecording() }
+                            } else if directShutter {
+                                Task { await fireShutterOnce() }
+                            } else {
+                                showShutterConfirm = true
+                            }
+                        }
+                )
 
                 Spacer()
 
@@ -972,9 +1720,54 @@ struct RemoteControlView: View {
         }
     }
 
+    /// Handles tapping any exposure/focus property chip. If S1 is currently held (e.g. after DMF focus scrubbing),
+    /// automatically releases S1 first so Sony's firmware unlocks focus-mode & exposure changes immediately.
+    @MainActor
+    private func handlePropertyButtonTap(
+        propCode: SonyPropertyCode,
+        prop: SonyDeviceProperty?,
+        isActive: Bool,
+        blockedReason: String?
+    ) {
+        registerRemoteInteraction()
+        if isAFHeld, let client {
+            isAFHeld = false
+            Task {
+                try? await client.setAutofocusHold(false)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                await refreshProperties()
+                let refreshed = resolvedProperty(for: propCode)
+                if unavailableReason(for: propCode, prop: refreshed) == nil {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        activeInlinePropCode = propCode.rawValue
+                    }
+                }
+            }
+            return
+        }
+        if let reason = blockedReason {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            statusText = reason
+            if prop == nil { Task { await refreshProperties() } }
+        } else {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                activeInlinePropCode = isActive ? nil : propCode.rawValue
+            }
+        }
+    }
+
     @MainActor
     private func writeProperty(_ prop: SonyDeviceProperty, value: Int64) async {
         guard let client else { return }
+        // Release S1 half-press before writing any camera property (especially focusMode DMF -> MF / AF-C)
+        if isAFHeld {
+            isAFHeld = false
+            try? await client.setAutofocusHold(false)
+            try? await Task.sleep(nanoseconds: 70_000_000)
+        }
+        if prop.code == SonyPropertyCode.focusMode.rawValue {
+            mfBarCollapsed = false
+        }
         let label = SonyDeviceProperty.format(code: prop.code, value: value)
         let token = UUID()
         propertyWriteTokens[prop.code] = token
@@ -987,7 +1780,12 @@ struct RemoteControlView: View {
         do {
             try await client.setProperty(code: prop.code, dataType: prop.dataType, value: value)
             guard propertyWriteTokens[prop.code] == token else { return }
-            statusText = "已设为 \(label)"
+            let raw32 = UInt32(truncatingIfNeeded: value)
+            if prop.code == SonyPropertyCode.driveMode.rawValue && raw32 >= 0x0001_0001 && raw32 <= 0x0001_0005 {
+                statusText = "已设为 \(label)（按住快门键不放即可连续连拍）"
+            } else {
+                statusText = "已设为 \(label)"
+            }
 
             if prop.code == SonyPropertyCode.focusArea.rawValue {
                 // Immediately preview the new S/M/L/Zone/Wide focus box size on the viewfinder
@@ -1036,6 +1834,10 @@ struct RemoteControlView: View {
     @MainActor
     private func stepManualFocus(_ steps: Int16) async {
         guard let client else { return }
+        if isDMFMode {
+            statusText = "DMF 下索尼不支持远程手动调焦，请点「切到 MF」"
+            return
+        }
         let dir = steps < 0 ? "近焦" : "远焦"
         statusText = "手动调焦 \(dir) (\(steps))..."
         do {
@@ -1131,8 +1933,47 @@ struct RemoteControlView: View {
     }
 
     @MainActor
+    private func startBurstShooting() async {
+        guard let client, !isBusy, !isBurstShooting else { return }
+        if isAFHeld {
+            isAFHeld = false
+            try? await client.setAutofocusHold(false)
+        }
+        isBusy = true
+        isBurstShooting = true
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        statusText = "连拍中... 松手停止"
+        do {
+            try await client.beginContinuousShutter()
+            // If the user already released their finger while S1/S2 was starting, stop immediately
+            if !isShutterPressed {
+                await stopBurstShooting()
+            }
+        } catch {
+            isBurstShooting = false
+            isBusy = false
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            statusText = "连拍启动失败：\(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func stopBurstShooting() async {
+        guard isBurstShooting else { return }
+        isBurstShooting = false
+        defer { isBusy = false }
+        if let client {
+            try? await client.endContinuousShutter()
+        }
+        triggerShutterFlash()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        statusText = "连拍已停止"
+    }
+
+    @MainActor
     private func fireShutterOnce() async {
         guard let client else { return }
+        registerRemoteInteraction()
         isBusy = true
         defer { isBusy = false }
 
@@ -1148,7 +1989,10 @@ struct RemoteControlView: View {
             selfTimerRemaining = 0
         }
 
-        if isAFHeld {
+        // In DMF mode, keep S1 held into triggerSingleShutter so the camera shoots at the manually fine-tuned focus plane;
+        // triggerSingleShutter releases S1 cleanly when finished.
+        let preserveDMFFocus = isDMFMode && isAFHeld
+        if isAFHeld && !preserveDMFFocus {
             isAFHeld = false
             try? await client.setAutofocusHold(false)
         }
@@ -1156,10 +2000,16 @@ struct RemoteControlView: View {
         statusText = "正在拍摄..."
         do {
             try await client.triggerSingleShutter()
+            if preserveDMFFocus {
+                isAFHeld = false
+            }
             triggerShutterFlash()
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             statusText = "已拍摄完成"
         } catch {
+            if preserveDMFFocus {
+                isAFHeld = false
+            }
             UINotificationFeedbackGenerator().notificationOccurred(.error)
             statusText = "拍照失败：\(error.localizedDescription)"
         }
@@ -1355,11 +2205,16 @@ struct RemoteControlView: View {
             liveViewSessionToken = token
             liveViewStream = stream
             isLiveViewRunning = true
+            isLiveViewIdleSleeping = false
+            scheduleIdleLiveViewSleep()
             statusText = "点击取景画面可触控对焦"
 
             overlayFlagsLock.withLock {
                 $0.showHistogram = showHistogram
                 $0.showFocusPeaking = showFocusPeaking
+                $0.thermalSaverMode = thermalSaverMode
+                $0.enableSharpnessMeter = showMFBar || isCameraInMF || vfZoomScale > 1.05
+                $0.focusROI = lastFocusPoint
             }
 
             // Decouple network drain from decode/analyze via bufferingNewest(1) so stale frames drop automatically.
@@ -1390,17 +2245,39 @@ struct RemoteControlView: View {
                 let processor = LiveViewProcessor()
                 var frames = 0
                 var windowStart = Date()
+                var lastDecodedAt = Date.distantPast
+                var lastHistogramAt = Date.distantPast
                 for await jpeg in frameStream {
                     if Task.isCancelled { break }
+                    let now = Date()
                     let flags = flagsLock.withLock { $0 }
+                    let thermal = ProcessInfo.processInfo.thermalState
+
+                    if flags.thermalSaverMode {
+                        let minFrameInterval: TimeInterval = (thermal == .serious || thermal == .critical) ? (1.0 / 12.0) : (1.0 / 18.0)
+                        if now.timeIntervalSince(lastDecodedAt) < minFrameInterval {
+                            continue
+                        }
+                    }
+                    lastDecodedAt = now
+
+                    let histInterval: TimeInterval = flags.thermalSaverMode ? 0.20 : 0.10
+                    let pauseHistForHeat = flags.thermalSaverMode && (thermal == .serious || thermal == .critical)
+                    let shouldComputeHistogram = flags.showHistogram
+                        && !pauseHistForHeat
+                        && now.timeIntervalSince(lastHistogramAt) >= histInterval
+                    if shouldComputeHistogram {
+                        lastHistogramAt = now
+                    }
                     guard let analysis = processor.process(
                         jpegData: jpeg,
-                        enableHistogram: flags.showHistogram,
-                        enableFocusPeaking: flags.showFocusPeaking
+                        enableHistogram: shouldComputeHistogram,
+                        enableFocusPeaking: flags.showFocusPeaking,
+                        enableSharpnessMeter: flags.enableSharpnessMeter,
+                        focusROI: flags.focusROI
                     ) else { continue }
 
                     frames += 1
-                    let now = Date()
                     let elapsed = now.timeIntervalSince(windowStart)
                     var computedFPS: Double?
                     if elapsed >= 1.0 {
@@ -1408,11 +2285,25 @@ struct RemoteControlView: View {
                         frames = 0
                         windowStart = now
                     }
+                    let keepHistogramHidden = !flags.showHistogram
+                    let keepSharpnessHidden = !flags.enableSharpnessMeter
                     await MainActor.run {
                         guard self.liveViewSessionToken == token, self.isLiveViewRunning else { return }
                         self.liveViewReconnectAttempts = 0
                         model.image = analysis.image
-                        model.histogramBins = analysis.histogramBins
+                        if keepHistogramHidden {
+                            model.histogramBins = nil
+                        } else if let bins = analysis.histogramBins {
+                            model.histogramBins = bins
+                        }
+                        if keepSharpnessHidden {
+                            model.sharpnessScore = nil
+                        } else if let sharp = analysis.sharpnessScore {
+                            model.sharpnessScore = sharp
+                            if sharp > model.peakSharpness {
+                                model.peakSharpness = sharp
+                            }
+                        }
                         if let fps = computedFPS {
                             model.fps = fps
                         }
@@ -1487,6 +2378,65 @@ struct RemoteControlView: View {
             liveViewModel.clear()
         }
         focusNormalizedPoint = nil
+    }
+
+    /// Resets the 60-second idle LiveView sleep timer whenever the user interacts with remote controls.
+    @MainActor
+    private func registerRemoteInteraction() {
+        guard autoPauseLiveViewOnIdle, isLiveViewRunning else { return }
+        scheduleIdleLiveViewSleep()
+    }
+
+    @MainActor
+    private func scheduleIdleLiveViewSleep() {
+        idleSleepTask?.cancel()
+        idleSleepTask = nil
+        guard autoPauseLiveViewOnIdle, isLiveViewRunning else { return }
+        idleSleepTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            guard !Task.isCancelled, autoPauseLiveViewOnIdle, isLiveViewRunning, isViewVisible else { return }
+            // Never auto-sleep while actively recording video, running intervalometer, bursting, or scrubbing focus.
+            if isRecordingVideo || intervalTask != nil || isBurstShooting || isFocusScrubbing {
+                scheduleIdleLiveViewSleep()
+                return
+            }
+            isLiveViewIdleSleeping = true
+            await stopLiveView(userInitiated: false, preserveFrame: true)
+            statusText = "60 秒无操作，已休眠取景为相机省电（轻点画面恢复）"
+        }
+    }
+
+    /// Immediately halts all remote viewfinder, decoder, focus-assist, and hold tasks when switching tabs or backgrounding.
+    @MainActor
+    private func suspendRemoteActivities() {
+        isViewVisible = false
+        idleSleepTask?.cancel()
+        idleSleepTask = nil
+        isLiveViewIdleSleeping = false
+        liveViewReconnectTask?.cancel()
+        liveViewReconnectTask = nil
+        focusAutoZoomResetTask?.cancel()
+        focusAutoZoomResetTask = nil
+        focusDriveTask?.cancel()
+        focusDriveTask = nil
+        isFocusScrubbing = false
+        focusDriveGear = 0
+        focusThumbNormX = 0.5
+        selfTimerTask?.cancel()
+        selfTimerTask = nil
+        selfTimerRemaining = 0
+        if isAFHeld {
+            isAFHeld = false
+            Task { try? await client?.setAutofocusHold(false) }
+        }
+        if isBurstShooting {
+            burstArmTask?.cancel()
+            burstArmTask = nil
+            isBurstShooting = false
+            isShutterPressed = false
+            Task { try? await client?.endContinuousShutter() }
+        }
+        Task { await stopLiveView(userInitiated: false) }
     }
 
     private func localizedPropName(_ code: SonyPropertyCode) -> String {
@@ -1582,6 +2532,49 @@ private struct HistogramOverlayView: View {
             RoundedRectangle(cornerRadius: 6)
                 .stroke(Color.white.opacity(0.25), lineWidth: 0.5)
         )
+    }
+}
+
+/// Real-time focus-region sharpness meter with glowing peak indicator (isolated via `LiveViewModel`).
+private struct LiveViewSharpnessMeterView: View {
+    @ObservedObject var model: LiveViewModel
+
+    var body: some View {
+        let score = Double(model.sharpnessScore ?? 0)
+        let peak = Double(max(model.peakSharpness, model.sharpnessScore ?? 0))
+        let isNearPeak = peak > 12 && score >= peak * 0.92
+
+        HStack(spacing: 5) {
+            Text("清晰度")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.6))
+
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let fillW = w * min(1, max(0, score / 100.0))
+                let peakX = w * min(1, max(0, peak / 100.0))
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.14))
+                    Capsule()
+                        .fill(isNearPeak ? Color.green : AppleTheme.cameraGold)
+                        .frame(width: fillW)
+                    if peak > 5 {
+                        Rectangle()
+                            .fill(Color.white)
+                            .frame(width: 1.5, height: 8)
+                            .offset(x: max(0, peakX - 1))
+                    }
+                }
+            }
+            .frame(width: 56, height: 6)
+
+            Text(model.sharpnessScore != nil ? String(format: "%.0f", score) : "--")
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .foregroundStyle(isNearPeak ? Color.green : .white.opacity(0.85))
+                .frame(width: 22, alignment: .trailing)
+        }
     }
 }
 #endif

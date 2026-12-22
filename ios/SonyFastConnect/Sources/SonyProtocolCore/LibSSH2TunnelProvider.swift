@@ -93,18 +93,36 @@ public actor LibSSH2TunnelProvider: SSHTunnelProviding {
         let cleanPassword = config.sshPassword.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanFingerprint = config.sshHostFingerprintSHA256.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let newWorker = try await Task.detached(priority: .userInitiated) {
-            try TunnelWorker(
-                host: cleanHost,
-                sshPort: config.sshPort,
-                user: cleanUser,
-                password: cleanPassword,
-                expectedFingerprint: cleanFingerprint,
-                forwardHost: config.ptpForwardHost,
-                forwardPort: config.ptpForwardPort
-            )
-        }.value
+        let cancelToken = TunnelConnectCancelToken()
+        let newWorker: TunnelWorker = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                // Run blocking TCP + libssh2 handshake on a dedicated GCD thread (never starving Swift's cooperative pool!)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let w = try TunnelWorker(
+                            host: cleanHost,
+                            sshPort: config.sshPort,
+                            user: cleanUser,
+                            password: cleanPassword,
+                            expectedFingerprint: cleanFingerprint,
+                            forwardHost: config.ptpForwardHost,
+                            forwardPort: config.ptpForwardPort,
+                            cancelToken: cancelToken
+                        )
+                        continuation.resume(returning: w)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelToken.cancel()
+        }
 
+        if Task.isCancelled {
+            await newWorker.stopAndWait()
+            throw CancellationError()
+        }
         self.worker = newWorker
         return newWorker.localPort
     }
@@ -120,6 +138,43 @@ public actor LibSSH2TunnelProvider: SSHTunnelProviding {
         if let w = worker {
             worker = nil
             await w.stopAndWait()
+        }
+    }
+}
+
+/// Allows `Task.cancel()` to immediately unblock a synchronous `connect()` / `libssh2_session_handshake()` by shutting down its socket.
+private final class TunnelConnectCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var activeFD: Int32 = -1
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func registerSocket(_ fd: Int32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        activeFD = fd
+        return true
+    }
+
+    func clearSocket() {
+        lock.lock()
+        activeFD = -1
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let fd = activeFD
+        lock.unlock()
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
         }
     }
 }
@@ -192,12 +247,19 @@ private final class TunnelWorker: @unchecked Sendable {
         password: String,
         expectedFingerprint: String,
         forwardHost: String,
-        forwardPort: UInt16
+        forwardPort: UInt16,
+        cancelToken: TunnelConnectCancelToken? = nil
     ) throws {
         self.kbdContext = KeyboardInteractiveContext(password: password)
 
+        if cancelToken?.isCancelled == true { throw CancellationError() }
         print("[SonyFastConnect][SSH2] Connecting TCP to \(host):\(sshPort)...")
-        let sock = try Self.connectTCP(host: host, port: sshPort, timeoutSeconds: 10)
+        let sock = try Self.connectTCP(host: host, port: sshPort, timeoutSeconds: 6, cancelToken: cancelToken)
+        if let cancelToken, !cancelToken.registerSocket(sock) {
+            Darwin.close(sock)
+            throw CancellationError()
+        }
+        defer { cancelToken?.clearSocket() }
 
         let abstractPtr = Unmanaged.passUnretained(kbdContext).toOpaque()
         guard let sess = libssh2_session_init_ex(nil, nil, nil, abstractPtr) else {
@@ -205,7 +267,7 @@ private final class TunnelWorker: @unchecked Sendable {
             throw LibSSH2TunnelError.sessionInitFailed
         }
 
-        libssh2_session_set_timeout(sess, 10_000)
+        libssh2_session_set_timeout(sess, 8_000)
         libssh2_session_set_blocking(sess, 1)
 
         print("[SonyFastConnect][SSH2] Performing SSH handshake...")
@@ -214,6 +276,7 @@ private final class TunnelWorker: @unchecked Sendable {
             let errMsg = Self.lastErrorMessage(session: sess)
             libssh2_session_free(sess)
             Darwin.close(sock)
+            if cancelToken?.isCancelled == true { throw CancellationError() }
             throw LibSSH2TunnelError.handshakeFailed(hs, errMsg)
         }
 
@@ -579,7 +642,7 @@ private final class TunnelWorker: @unchecked Sendable {
 
     // MARK: - POSIX socket helpers
 
-    private static func connectTCP(host: String, port: UInt16, timeoutSeconds: Int32) throws -> Int32 {
+    private static func connectTCP(host: String, port: UInt16, timeoutSeconds: Int32, cancelToken: TunnelConnectCancelToken? = nil) throws -> Int32 {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -622,11 +685,24 @@ private final class TunnelWorker: @unchecked Sendable {
         }
 
         if rc < 0 {
-            var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
-            let prc = Darwin.poll(&pfd, 1, timeoutSeconds * 1000)
-            if prc <= 0 {
-                Darwin.close(sock)
-                throw LibSSH2TunnelError.tcpConnectFailed("connect() timed out after \(timeoutSeconds)s")
+            let deadline = Date().addingTimeInterval(Double(timeoutSeconds))
+            while true {
+                if cancelToken?.isCancelled == true {
+                    Darwin.close(sock)
+                    throw CancellationError()
+                }
+                let remMS = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
+                if remMS <= 0 {
+                    Darwin.close(sock)
+                    throw LibSSH2TunnelError.tcpConnectFailed("connect() timed out after \(timeoutSeconds)s")
+                }
+                var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
+                let prc = Darwin.poll(&pfd, 1, min(remMS, 150))
+                if prc > 0 { break }
+                if prc < 0 && errno != EINTR {
+                    Darwin.close(sock)
+                    throw LibSSH2TunnelError.tcpConnectFailed("poll() failed (errno=\(errno))")
+                }
             }
             var soErr: Int32 = 0
             var len = socklen_t(MemoryLayout<Int32>.size)

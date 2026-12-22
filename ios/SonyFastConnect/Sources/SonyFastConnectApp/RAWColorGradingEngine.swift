@@ -346,7 +346,7 @@ struct RGBHistogramBins: Sendable, Equatable {
 
 struct RAWRenderResult: Sendable {
     let previewImage: UIImage
-    let histogram: RGBHistogramBins
+    let histogram: RGBHistogramBins?
 }
 
 /// 14-bit Sony ARW RAW (`LibRaw` 0.22+) + Metal `CIContext` Display P3 grading engine.
@@ -436,18 +436,27 @@ actor RAWColorGradingEngine {
         originalPreviewUIImage
     }
 
-    /// Renders interactive preview (~1600px) + 64-bin R/G/B histogram on GPU.
-    func renderPreview(adjustments: RAWGradingAdjustments, lut: ParsedCubeLUT?) -> RAWRenderResult? {
+    /// Renders interactive preview (~1600px) + optional 64-bin R/G/B histogram on GPU.
+    func renderPreview(
+        adjustments: RAWGradingAdjustments,
+        lut: ParsedCubeLUT?,
+        includeHistogram: Bool = true
+    ) -> RAWRenderResult? {
         guard !Task.isCancelled, let base = previewBaseImage else { return nil }
         let graded = applyColorPipeline(to: base, adjustments: adjustments, lut: lut)
         guard !Task.isCancelled,
               let cg = ciContext.createCGImage(graded, from: graded.extent, format: .RGBA8, colorSpace: displayP3) else {
             return nil
         }
-        // Histogram directly on display-referred pixels (NSNull colorSpace prevents CoreImage from
-        // re-linearizing into extendedLinearDisplayP3 and crushing shadows into bin 0).
-        let displayImage = CIImage(cgImage: cg, options: [.colorSpace: NSNull()])
-        let hist = computeRGBHistogram(from: displayImage)
+        let hist: RGBHistogramBins?
+        if includeHistogram {
+            // Histogram directly on display-referred pixels (NSNull colorSpace prevents CoreImage from
+            // re-linearizing into extendedLinearDisplayP3 and crushing shadows into bin 0).
+            let displayImage = CIImage(cgImage: cg, options: [.colorSpace: NSNull()])
+            hist = computeRGBHistogram(from: displayImage)
+        } else {
+            hist = nil
+        }
         return RAWRenderResult(previewImage: UIImage(cgImage: cg), histogram: hist)
     }
 

@@ -226,6 +226,8 @@ enum CanvasFullResExporter {
 // MARK: - PS-Style Free Canvas Studio View
 
 struct CanvasStudioView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     let onClose: () -> Void
 
     // Canvas dimensions in pixels (default 1000 x 10000 px as requested)
@@ -271,166 +273,33 @@ struct CanvasStudioView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color(white: 0.11).ignoresSafeArea()
+        VStack(spacing: 0) {
+            topToolbar
 
-            GeometryReader { geo in
-                let pasteboardMargin: CGFloat = 34
-                let baseFitScale = max(0.05, (geo.size.width - pasteboardMargin * 2) / CGFloat(max(canvasWidth, 1)))
-                let displayScale = baseFitScale * viewZoom
-                let displayW = CGFloat(canvasWidth) * displayScale
-                let displayH = CGFloat(canvasHeight) * displayScale
-                let padX = max(pasteboardMargin, (geo.size.width - displayW) / 2)
-                let padY: CGFloat = 44
-
-                ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                    ZStack(alignment: .topLeading) {
-                        // Outer Photoshop-style dark pasteboard (allows seeing out-of-bounds image areas)
-                        Color.clear
-                            .frame(width: max(geo.size.width, displayW + padX * 2),
-                                   height: max(geo.size.height, displayH + padY * 2))
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedLayerID = nil
-                            }
-
-                        // The Canvas + Layers
-                        ZStack(alignment: .topLeading) {
-                            // Canvas paper
-                            Rectangle()
-                                .fill(backgroundPreset.color)
-                                .frame(width: displayW, height: displayH)
-                                .shadow(color: .black.opacity(0.5), radius: 14, y: 4)
-
-                            // Photo layers (allowed to extend outside canvas bounds!)
-                            // Anti-misoperation design: ONLY the actively selected & unlocked layer accepts drag/resize;
-                            // touching any unselected or locked layer scrolls the canvas smoothly!
-                            ForEach(layers.sorted(by: { $0.zIndex < $1.zIndex })) { layer in
-                                let isSelected = (selectedLayerID == layer.id)
-                                let canManipulate = isSelected && !isCanvasLocked && !layer.isLocked
-                                let dispRect = CGRect(
-                                    x: layer.frame.origin.x * displayScale,
-                                    y: layer.frame.origin.y * displayScale,
-                                    width: layer.frame.size.width * displayScale,
-                                    height: layer.frame.size.height * displayScale
-                                )
-
-                                ZStack {
-                                    Image(uiImage: layer.previewImage)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: max(12, dispRect.width), height: max(12, dispRect.height))
-                                        .clipped()
-                                        .overlay {
-                                            if isSelected {
-                                                Rectangle()
-                                                    .stroke(
-                                                        (isCanvasLocked || layer.isLocked) ? Color.white.opacity(0.65) : AppleTheme.cameraGold,
-                                                        style: StrokeStyle(lineWidth: 2, dash: (isCanvasLocked || layer.isLocked) ? [5, 4] : [])
-                                                    )
-                                            }
-                                        }
-                                        .overlay(alignment: .topLeading) {
-                                            if layer.isLocked {
-                                                Image(systemName: "lock.fill")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundStyle(.white)
-                                                    .padding(5)
-                                                    .background(.black.opacity(0.65))
-                                                    .clipShape(Circle())
-                                                    .padding(6)
-                                            }
-                                        }
-                                        .onTapGesture {
-                                            guard !isCanvasLocked else {
-                                                showToast("画布已锁定（浏览模式），点右上角解锁后可编辑")
-                                                return
-                                            }
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            selectAndRaise(layer.id)
-                                        }
-                                        .highPriorityGesture(
-                                            layerDragGesture(for: layer, displayScale: displayScale),
-                                            including: canManipulate ? .all : .none
-                                        )
-                                        .simultaneousGesture(
-                                            layerPinchGesture(for: layer),
-                                            including: canManipulate ? .all : .none
-                                        )
-                                }
-                                // Handles sit OUTSIDE Image's highPriorityGesture so dragging handles always resizes cleanly!
-                                .overlay(alignment: .trailing) {
-                                    if canManipulate {
-                                        edgeWidthHandle(for: layer, displayScale: displayScale)
-                                    }
-                                }
-                                .overlay(alignment: .bottom) {
-                                    if canManipulate {
-                                        edgeHeightHandle(for: layer, displayScale: displayScale)
-                                    }
-                                }
-                                .overlay(alignment: .bottomTrailing) {
-                                    if canManipulate {
-                                        resizeHandle(for: layer, displayScale: displayScale)
-                                    }
-                                }
-                                .position(x: dispRect.midX, y: dispRect.midY)
-                            }
-
-                            // Canvas outer boundary hairline (stays visible over out-of-bounds photos)
-                            Rectangle()
-                                .stroke(Color.white.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: clipPreviewToCanvas ? [] : [5, 4]))
-                                .frame(width: displayW, height: displayH)
-                                .allowsHitTesting(false)
-
-                            // Smart magnetic alignment guides (PS cyan/magenta lines)
-                            ForEach(activeGuides) { guide in
-                                if guide.axis == .vertical {
-                                    Rectangle()
-                                        .fill(guide.isCanvasGuide ? Color.cyan : Color(red: 1.0, green: 0.25, blue: 0.72))
-                                        .frame(width: 1.2, height: displayH)
-                                        .position(x: guide.coordinate * displayScale, y: displayH / 2)
-                                        .allowsHitTesting(false)
-                                } else {
-                                    Rectangle()
-                                        .fill(guide.isCanvasGuide ? Color.cyan : Color(red: 1.0, green: 0.25, blue: 0.72))
-                                        .frame(width: displayW, height: 1.2)
-                                        .position(x: displayW / 2, y: guide.coordinate * displayScale)
-                                        .allowsHitTesting(false)
-                                }
-                            }
+            if horizontalSizeClass == .regular {
+                HStack(spacing: 0) {
+                    canvasPasteboardArea
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Rectangle()
+                        .fill(AppleTheme.darkHairline)
+                        .frame(width: 0.5)
+                    VStack(spacing: 0) {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            bottomControlDeck
                         }
-                        .frame(width: displayW, height: displayH, alignment: .topLeading)
-                        .modifier(ConditionalClipModifier(enabled: clipPreviewToCanvas))
-                        .offset(x: padX, y: padY)
                     }
+                    .frame(width: 310)
+                    .background(AppleTheme.studioDeck)
                 }
-                .overlay {
-                    if layers.isEmpty && !isImportingPhotos {
-                        emptyCanvasHint
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if let toast = toastText {
-                        Text(toast)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.black.opacity(0.82))
-                            .clipShape(Capsule())
-                            .padding(.bottom, 12)
-                            .transition(.opacity)
-                    }
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                canvasPasteboardArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                bottomControlDeck
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            topToolbar
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            bottomControlDeck
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(white: 0.11).ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onDisappear {
             try? FileManager.default.removeItem(at: Self.canvasCacheDir)
@@ -445,6 +314,153 @@ struct CanvasStudioView: View {
             canvasSizeConfigSheet
                 .presentationDetents([.medium, .large])
                 .preferredColorScheme(.dark)
+        }
+    }
+
+    // MARK: - Pasteboard Canvas Area
+
+    private var canvasPasteboardArea: some View {
+        GeometryReader { geo in
+            let pasteboardMargin: CGFloat = 34
+            let baseFitScale = max(0.05, (geo.size.width - pasteboardMargin * 2) / CGFloat(max(canvasWidth, 1)))
+            let displayScale = baseFitScale * viewZoom
+            let displayW = CGFloat(canvasWidth) * displayScale
+            let displayH = CGFloat(canvasHeight) * displayScale
+            let padX = max(pasteboardMargin, (geo.size.width - displayW) / 2)
+            let padY: CGFloat = 44
+
+            ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                        .frame(width: max(geo.size.width, displayW + padX * 2),
+                               height: max(geo.size.height, displayH + padY * 2))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            selectedLayerID = nil
+                        }
+
+                    Rectangle()
+                        .fill(backgroundPreset.color)
+                        .frame(width: displayW, height: displayH)
+                        .shadow(color: .black.opacity(0.5), radius: 14, y: 4)
+                        .overlay(alignment: .topLeading) {
+                            ZStack(alignment: .topLeading) {
+                                ForEach(layers.sorted(by: { $0.zIndex < $1.zIndex })) { layer in
+                                    let isSelected = (selectedLayerID == layer.id)
+                                    let canManipulate = isSelected && !isCanvasLocked && !layer.isLocked
+                                    let dispRect = CGRect(
+                                        x: layer.frame.origin.x * displayScale,
+                                        y: layer.frame.origin.y * displayScale,
+                                        width: layer.frame.size.width * displayScale,
+                                        height: layer.frame.size.height * displayScale
+                                    )
+
+                                    ZStack {
+                                        Image(uiImage: layer.previewImage)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: max(12, dispRect.width), height: max(12, dispRect.height))
+                                            .clipped()
+                                            .overlay {
+                                                if isSelected {
+                                                    Rectangle()
+                                                        .stroke(
+                                                            (isCanvasLocked || layer.isLocked) ? Color.white.opacity(0.65) : AppleTheme.cameraGold,
+                                                            style: StrokeStyle(lineWidth: 2, dash: (isCanvasLocked || layer.isLocked) ? [5, 4] : [])
+                                                        )
+                                                }
+                                            }
+                                            .overlay(alignment: .topLeading) {
+                                                if layer.isLocked {
+                                                    Image(systemName: "lock.fill")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                        .foregroundStyle(.white)
+                                                        .padding(5)
+                                                        .background(.black.opacity(0.65))
+                                                        .clipShape(Circle())
+                                                        .padding(6)
+                                                }
+                                            }
+                                            .onTapGesture {
+                                                guard !isCanvasLocked else {
+                                                    showToast("画布已锁定（浏览模式），点右上角解锁后可编辑")
+                                                    return
+                                                }
+                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                selectAndRaise(layer.id)
+                                            }
+                                            .highPriorityGesture(
+                                                layerDragGesture(for: layer, displayScale: displayScale),
+                                                including: canManipulate ? .all : .none
+                                            )
+                                            .simultaneousGesture(
+                                                layerPinchGesture(for: layer),
+                                                including: canManipulate ? .all : .none
+                                            )
+                                    }
+                                    .overlay(alignment: .trailing) {
+                                        if canManipulate {
+                                            edgeWidthHandle(for: layer, displayScale: displayScale)
+                                        }
+                                    }
+                                    .overlay(alignment: .bottom) {
+                                        if canManipulate {
+                                            edgeHeightHandle(for: layer, displayScale: displayScale)
+                                        }
+                                    }
+                                    .overlay(alignment: .bottomTrailing) {
+                                        if canManipulate {
+                                            resizeHandle(for: layer, displayScale: displayScale)
+                                        }
+                                    }
+                                    .position(x: dispRect.midX, y: dispRect.midY)
+                                }
+
+                                Rectangle()
+                                    .stroke(Color.white.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: clipPreviewToCanvas ? [] : [5, 4]))
+                                    .frame(width: displayW, height: displayH)
+                                    .allowsHitTesting(false)
+
+                                ForEach(activeGuides) { guide in
+                                    if guide.axis == .vertical {
+                                        Rectangle()
+                                            .fill(guide.isCanvasGuide ? Color.cyan : Color(red: 1.0, green: 0.25, blue: 0.72))
+                                            .frame(width: 1.2, height: displayH)
+                                            .position(x: guide.coordinate * displayScale, y: displayH / 2)
+                                            .allowsHitTesting(false)
+                                    } else {
+                                        Rectangle()
+                                            .fill(guide.isCanvasGuide ? Color.cyan : Color(red: 1.0, green: 0.25, blue: 0.72))
+                                            .frame(width: displayW, height: 1.2)
+                                            .position(x: displayW / 2, y: guide.coordinate * displayScale)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
+                            }
+                            .frame(width: displayW, height: displayH, alignment: .topLeading)
+                        }
+                        .modifier(ConditionalClipModifier(enabled: clipPreviewToCanvas))
+                        .offset(x: padX, y: padY)
+                }
+            }
+            .overlay {
+                if layers.isEmpty && !isImportingPhotos {
+                    emptyCanvasHint
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let toast = toastText {
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.82))
+                        .clipShape(Capsule())
+                        .padding(.bottom, 12)
+                        .transition(.opacity)
+                }
+            }
         }
     }
 
@@ -501,13 +517,13 @@ struct CanvasStudioView: View {
             }
             .buttonStyle(.plain)
 
-            // Toggle snap guides
+            // Toggle snap guides (universal SF Symbol 'grid' — valid on iOS 16.2+)
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 snapEnabled.toggle()
                 showToast(snapEnabled ? "已开启磁吸对齐参考线" : "已关闭磁吸对齐")
             } label: {
-                Image(systemName: snapEnabled ? "magnet.fill" : "magnet")
+                Image(systemName: "grid")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(snapEnabled ? .black : .white.opacity(0.8))
                     .frame(width: 32, height: 32)
@@ -524,9 +540,9 @@ struct CanvasStudioView: View {
             } label: {
                 Image(systemName: clipPreviewToCanvas ? "crop" : "viewfinder")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(clipPreviewToCanvas ? .black : .white.opacity(0.9))
                     .frame(width: 32, height: 32)
-                    .background(Color.white.opacity(0.12))
+                    .background(clipPreviewToCanvas ? AppleTheme.cameraGold : Color.white.opacity(0.12))
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
@@ -807,6 +823,21 @@ struct CanvasStudioView: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+
+                if !layers.isEmpty {
+                    Button {
+                        trimCanvasHeightToContent()
+                    } label: {
+                        Label("裁去留白", systemImage: "crop")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
+                            .background(AppleTheme.studioChip)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 Spacer()
 
@@ -1110,6 +1141,19 @@ struct CanvasStudioView: View {
         }
     }
 
+    private func trimCanvasHeightToContent() {
+        guard !layers.isEmpty else { return }
+        let maxBottom = layers.map { $0.frame.maxY }.max() ?? CGFloat(canvasHeight)
+        let trimmedH = max(200, min(20000, Int(ceil(maxBottom))))
+        guard canvasWidth * trimmedH <= CanvasFullResExporter.maxSafePixels else {
+            showToast("内容高度超过 6000 万像素上限")
+            return
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        canvasHeight = trimmedH
+        showToast("已按图片内容裁去留白：\(canvasWidth) × \(trimmedH) px")
+    }
+
     private func fitLayerToCanvasWidth(index idx: Int) {
         let cw = CGFloat(canvasWidth)
         let newH = cw / max(layers[idx].aspectRatio, 0.05)
@@ -1339,7 +1383,7 @@ private struct ConditionalClipModifier: ViewModifier {
     let enabled: Bool
     func body(content: Content) -> some View {
         if enabled {
-            content.clipped()
+            content.clipShape(Rectangle())
         } else {
             content
         }

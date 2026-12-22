@@ -247,6 +247,7 @@ final class BatchTransferManager: ObservableObject {
     }
 
     func cancel() {
+        let hadActiveWork = isRunning || queue.contains(where: { $0.state == .downloading || $0.state == .pending })
         // Reset the in-flight item here: cancel() replaces batchID, so the task's own
         // cancellation handler can no longer write queue state.
         if let idx = queue.firstIndex(where: { $0.state == .downloading }) {
@@ -257,7 +258,9 @@ final class BatchTransferManager: ObservableObject {
         runTask = nil
         isRunning = false
         currentFileName = ""
-        statusBanner = "已取消批量传输"
+        if hadActiveWork {
+            statusBanner = "已取消批量传输"
+        }
     }
 
     func clearFinished() {

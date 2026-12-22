@@ -60,16 +60,14 @@ struct VideoFramePickerView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            playerArea
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
+        VStack(spacing: 0) {
             topBar
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            playerArea
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             controlDeck
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .task { await setupPlayer() }
         .onAppear(perform: addTimeObserver)

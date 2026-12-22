@@ -43,8 +43,10 @@ public actor SonyLiveViewStream {
         format: SonyLiveViewFrameFormat = .sonyPTP16Byte
     ) async throws -> SonyLiveViewStream {
         let transport = try await dialer.dial(host: host, port: localPort)
-        // Detect silent camera LiveView stalls (e.g. after rapid shutter bursts) so the UI can auto-reconnect promptly.
-        transport.configure(idleTimeout: 3.5, cancelOnTaskCancel: true)
+        // A7M5 (5GHz PTP/IP) uses 3.5s stall detection; α6400 (2.4GHz ScalarWebAPI) pauses briefly during AF/shutter/Wi-Fi jitter,
+        // so give it 7.0s before forcing a full HTTP reconnect to avoid unnecessary stutter.
+        let stallTimeout: TimeInterval = (format == .scalarWebAPI) ? 7.0 : 3.5
+        transport.configure(idleTimeout: stallTimeout, cancelOnTaskCancel: true)
         do {
             let req = "GET \(requestPath) HTTP/1.1\r\nHost: \(hostHeader)\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n"
             print("[SonyFastConnect][LiveView] Sending HTTP GET \(requestPath)")

@@ -10,6 +10,8 @@ import SonyProtocolCore
 enum AppPrefs {
     static let autoStartLiveView = "sfc.pref.autoStartLiveView"
     static let directShutterWithoutConfirm = "sfc.pref.directShutter"
+    static let thermalSaverMode = "sfc.pref.thermalSaverMode"
+    static let autoPauseLiveViewOnIdle = "sfc.pref.autoPauseLiveViewOnIdle"
 }
 
 /// Productized iOS root container: Smart 1-Tap Connect, Pro Monitor Remote, and Native-style Photo Gallery.
@@ -19,6 +21,8 @@ public struct ContentView: View {
     @AppStorage("sfc.camera.sshFingerprint") private var sshFingerprint: String = ""
     @AppStorage(AppPrefs.autoStartLiveView) private var autoStartLiveView: Bool = true
     @AppStorage(AppPrefs.directShutterWithoutConfirm) private var directShutter: Bool = true
+    @AppStorage(AppPrefs.thermalSaverMode) private var thermalSaverMode: Bool = false
+    @AppStorage(AppPrefs.autoPauseLiveViewOnIdle) private var autoPauseLiveViewOnIdle: Bool = true
     @State private var sshPassword: String = KeychainPasswordStore.load() ?? ""
 
     @State private var selectedTab: Int = 0
@@ -30,6 +34,7 @@ public struct ContentView: View {
     @State private var didBackground: Bool = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var connectTask: Task<Void, Never>?
+    @State private var connectAttemptID: UUID = UUID()
     @State private var pendingClient: (any SonyCameraClient)?
     @State private var activeClient: (any SonyCameraClient)?
     @State private var mediaItems: [CameraMediaItem] = []
@@ -79,6 +84,7 @@ public struct ContentView: View {
                 accessMode: deviceSummary?.accessMode ?? .unknown,
                 autoStartLiveView: autoStartLiveView,
                 directShutter: directShutter,
+                isActiveTab: selectedTab == 1,
                 statusText: $statusText
             )
             .tabItem {
@@ -96,7 +102,12 @@ public struct ContentView: View {
             }
             .tag(2)
 
-            RAWStudioTabView()
+            RAWStudioTabView(
+                isCameraConnected: activeClient != nil,
+                onDisconnectCamera: {
+                    Task { await disconnectCamera() }
+                }
+            )
                 .tabItem {
                     Label("P图", systemImage: "slider.horizontal.3")
                 }
@@ -119,6 +130,11 @@ public struct ContentView: View {
                     break
                 }
             }
+        }
+        .onChange(of: selectedTab) { tab in
+            #if canImport(UIKit)
+            UIApplication.shared.isIdleTimerDisabled = (activeClient != nil && tab == 1)
+            #endif
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
@@ -148,14 +164,16 @@ public struct ContentView: View {
 
     private var reconnectBanner: some View {
         Button {
-            if !isBusy {
+            if isBusy {
+                cancelConnecting()
+            } else {
                 connectTask = Task { await smartConnect() }
             }
         } label: {
             HStack(spacing: 8) {
                 if isBusy {
                     ProgressView().tint(.white)
-                    Text("正在重连...")
+                    Text("正在重连（轻点取消）")
                 } else {
                     Image(systemName: "wifi.exclamationmark")
                     Text("连接已断开 · 点此一键重连")
@@ -373,7 +391,7 @@ public struct ContentView: View {
             Text("1. 打开 A7M5 菜单「网络 → 电脑遥控功能 → 访问验证信息」，查看用户名与密码。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text("2. 点击上方“首次配置相机凭证”填入一次即可加密保存在本机钥匙串，以后全程一键直连。")
+            Text("2. 点击上方「连接设置」填入一次即可加密保存在本机钥匙串，以后全程一键直连。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Text("相机模式区别：\n• 遥控拍摄 / 使用智能手机控制：支持遥控、实时取景与传图\n• 发送到智能手机：仅支持在「相册」浏览与下载，不能遥控")
@@ -490,6 +508,22 @@ public struct ContentView: View {
                 Section("拍摄与取景习惯") {
                     Toggle("进入遥控页自动开启取景", isOn: $autoStartLiveView)
                     Toggle("点击快门直接拍摄（免弹窗确认）", isOn: $directShutter)
+                    Toggle(isOn: $autoPauseLiveViewOnIdle) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("遥控无操作自动休眠取景（60秒）")
+                            Text("60 秒未操作自动暂停相机 30fps 取景推流以省电，轻点画面即可瞬间恢复")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle(isOn: $thermalSaverMode) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("省电降温模式（温控降频）")
+                            Text("开启后取景限帧 18fps、机身偏热自动降帧并降低调色 GPU 频率；关闭则保持满帧流畅")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 Section("高级网络参数") {
@@ -516,6 +550,7 @@ public struct ContentView: View {
 
     @MainActor
     private func cancelConnecting() {
+        connectAttemptID = UUID()
         connectTask?.cancel()
         connectTask = nil
         let clientToClose = pendingClient
@@ -530,13 +565,17 @@ public struct ContentView: View {
 
     @MainActor
     private func smartConnect() async {
+        let attemptID = UUID()
+        connectAttemptID = attemptID
         isBusy = true
         errorHint = nil
         connectionLost = false
         defer {
-            isBusy = false
-            pendingClient = nil
-            connectTask = nil
+            if connectAttemptID == attemptID {
+                isBusy = false
+                pendingClient = nil
+                connectTask = nil
+            }
         }
 
         if let existing = activeClient {
@@ -605,14 +644,14 @@ public struct ContentView: View {
                 group.cancelAll()
                 return result
             }
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, connectAttemptID == attemptID else {
                 await client.disconnect()
                 return
             }
             activeClient = client
             deviceSummary = summary
             #if canImport(UIKit)
-            UIApplication.shared.isIdleTimerDisabled = true
+            UIApplication.shared.isIdleTimerDisabled = (selectedTab == 1)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             #endif
             if summary.accessMode == .unknown {
@@ -622,11 +661,15 @@ public struct ContentView: View {
             }
         } catch is CancellationError {
             await client.disconnect()
-            statusText = "已取消连接"
-        } catch {
-            if Task.isCancelled {
-                await client.disconnect()
+            if connectAttemptID == attemptID {
                 statusText = "已取消连接"
+            }
+        } catch {
+            if Task.isCancelled || connectAttemptID != attemptID {
+                await client.disconnect()
+                if connectAttemptID == attemptID {
+                    statusText = "已取消连接"
+                }
                 return
             }
             print("[SonyFastConnect][Connect] error: \(String(describing: error))")
