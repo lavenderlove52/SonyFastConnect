@@ -19,18 +19,19 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class CreativeSubTab(val label: String) {
-    COLOR_DARKROOM("调色暗房"),
+    COLOR_DARKROOM("调色/文字"),
+    LIVE_PHOTO("Live实况"),
     COLLAGE("拼图"),
-    VIDEO_GIF("视频转动图")
+    VIDEO_GIF("GIF动图")
 }
 
 data class CreativeUiState(
     val activeSubTab: CreativeSubTab = CreativeSubTab.COLOR_DARKROOM,
-    val statusMessage: String = "离机创作：选照片调色、拼图或视频转 GIF 动图",
+    val statusMessage: String = "离机创作：调色/加文字、做 Live 实况图、拼图或转 GIF",
     val isBusy: Boolean = false,
     val progress: Float = 0f,
 
-    // 1. Color Darkroom
+    // 1. Color Darkroom + Text/Emoji Overlay + Pinch Zoom
     val editUri: Uri? = null,
     val editOriginalPreview: Bitmap? = null,
     val editGradedPreview: Bitmap? = null,
@@ -38,13 +39,33 @@ data class CreativeUiState(
     val adjustments: ColorAdjustments = ColorAdjustments(),
     val selectedLookLabel: String = BuiltInFilmLook.NONE.label,
     val watermarkConfig: ExportWatermarkConfig = ExportWatermarkConfig(),
+    val overlays: List<PhotoOverlayItem> = emptyList(),
+    val selectedOverlayId: String? = null,
+    val editZoom: Float = 1f,
+    val editPanX: Float = 0f,
+    val editPanY: Float = 0f,
 
-    // 2. Collage
+    // 2. Live Photo Studio (Single + 3-in-1 + Animated Preview)
+    val liveMode: LiveLayoutMode = LiveLayoutMode.THREE_PANEL,
+    val liveBorder: LiveBorderStyle = LiveBorderStyle.CINEMA_BLACK,
+    val liveSlots: List<LiveVideoSlot> = listOf(
+        LiveVideoSlot(0, "上格视频"),
+        LiveVideoSlot(1, "中格视频"),
+        LiveVideoSlot(2, "下格视频")
+    ),
+    val liveActiveSlotIndex: Int = 0,
+    val liveClipDurationMs: Long = 3000L,
+    val liveCoverRatio: Float = 0.5f,
+    val liveLook: BuiltInFilmLook = BuiltInFilmLook.NONE,
+    val livePreviewFrames: List<Bitmap> = emptyList(),
+    val isLivePlaying: Boolean = true,
+
+    // 3. Collage
     val collageUris: List<Uri> = emptyList(),
     val collageConfig: CollageConfig = CollageConfig(),
     val collagePreview: Bitmap? = null,
 
-    // 3. Video to GIF
+    // 4. Video to GIF
     val videoUri: Uri? = null,
     val videoDurationMs: Long = 0L,
     val videoStartMs: Long = 0L,
@@ -65,6 +86,7 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
     private var activeEditLut: CubeLut3D? = null
 
     private var previewRenderJob: Job? = null
+    private var livePreviewJob: Job? = null
     private var collageRenderJob: Job? = null
     private var videoPreviewJob: Job? = null
     private var collageSourceBitmaps: List<Bitmap> = emptyList()
@@ -73,7 +95,7 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update { it.copy(activeSubTab = tab) }
     }
 
-    // ==================== 1. COLOR DARKROOM ====================
+    // ==================== 1. COLOR DARKROOM + TEXT OVERLAY + ZOOM ====================
 
     fun loadEditPhoto(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -87,15 +109,44 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
                         editOriginalPreview = preview,
                         editGradedPreview = preview,
                         adjustments = ColorAdjustments(),
+                        overlays = emptyList(),
+                        selectedOverlayId = null,
+                        editZoom = 1f,
+                        editPanX = 0f,
+                        editPanY = 0f,
                         showOriginalCompare = false,
                         isBusy = false,
-                        statusMessage = "已载入照片（${preview.width}×${preview.height} 预览）"
+                        statusMessage = "已载入照片（双指可放大缩小，可加文字/调色）"
                     )
                 }
                 scheduleDarkroomRender(immediate = true)
             } catch (e: Throwable) {
                 _uiState.update { it.copy(isBusy = false, statusMessage = "载入失败：${e.message}") }
             }
+        }
+    }
+
+    fun applyEditZoomAndPan(zoomChange: Float, panDx: Float, panDy: Float, containerW: Float, containerH: Float) {
+        _uiState.update {
+            val nextScale = (it.editZoom * zoomChange).coerceIn(1f, 5f)
+            if (nextScale <= 1.01f) {
+                it.copy(editZoom = 1f, editPanX = 0f, editPanY = 0f)
+            } else {
+                val maxX = containerW * (nextScale - 1f) / 2f
+                val maxY = containerH * (nextScale - 1f) / 2f
+                it.copy(
+                    editZoom = nextScale,
+                    editPanX = (it.editPanX + panDx).coerceIn(-maxX, maxX),
+                    editPanY = (it.editPanY + panDy).coerceIn(-maxY, maxY)
+                )
+            }
+        }
+    }
+
+    fun toggleEditDoubleTapZoom() {
+        _uiState.update {
+            val next = if (it.editZoom > 1.2f) 1f else 2.5f
+            it.copy(editZoom = next, editPanX = 0f, editPanY = 0f)
         }
     }
 
@@ -109,9 +160,14 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update {
             it.copy(
                 adjustments = ColorAdjustments(),
+                overlays = emptyList(),
+                selectedOverlayId = null,
+                editZoom = 1f,
+                editPanX = 0f,
+                editPanY = 0f,
                 selectedLookLabel = BuiltInFilmLook.NONE.label,
                 showOriginalCompare = false,
-                statusMessage = "已重置全部调色参数"
+                statusMessage = "已重置全部调色与文字"
             )
         }
         scheduleDarkroomRender(immediate = true)
@@ -160,16 +216,73 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         scheduleDarkroomRender(immediate = true)
     }
 
+    fun addTextOverlay(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val item = PhotoOverlayItem(content = clean, isEmoji = false)
+        _uiState.update {
+            it.copy(
+                overlays = it.overlays + item,
+                selectedOverlayId = item.id,
+                showOriginalCompare = false,
+                statusMessage = "已添加文字（可拖动位置、改字体/横竖排/颜色）"
+            )
+        }
+        scheduleDarkroomRender(immediate = true)
+    }
+
+    fun addEmojiOverlay(emoji: String) {
+        val item = PhotoOverlayItem(content = emoji, isEmoji = true, scale = 1.1f)
+        _uiState.update {
+            it.copy(
+                overlays = it.overlays + item,
+                selectedOverlayId = item.id,
+                showOriginalCompare = false,
+                statusMessage = "已添加贴纸 $emoji"
+            )
+        }
+        scheduleDarkroomRender(immediate = true)
+    }
+
+    fun selectOverlay(id: String?) {
+        _uiState.update { it.copy(selectedOverlayId = id) }
+    }
+
+    fun updateSelectedOverlay(transform: (PhotoOverlayItem) -> PhotoOverlayItem) {
+        val selId = _uiState.value.selectedOverlayId ?: return
+        _uiState.update { st ->
+            st.copy(
+                overlays = st.overlays.map { if (it.id == selId) transform(it) else it },
+                showOriginalCompare = false
+            )
+        }
+        scheduleDarkroomRender(immediate = false)
+    }
+
+    fun deleteSelectedOverlay() {
+        val selId = _uiState.value.selectedOverlayId ?: return
+        _uiState.update { st ->
+            val remaining = st.overlays.filterNot { it.id == selId }
+            st.copy(
+                overlays = remaining,
+                selectedOverlayId = remaining.lastOrNull()?.id,
+                statusMessage = "已删除文字/贴纸层"
+            )
+        }
+        scheduleDarkroomRender(immediate = true)
+    }
+
     private fun scheduleDarkroomRender(immediate: Boolean) {
         previewRenderJob?.cancel()
         previewRenderJob = viewModelScope.launch(Dispatchers.Default) {
-            if (!immediate) delay(45)
+            if (!immediate) delay(40)
             val st = _uiState.value
             val src = st.editOriginalPreview ?: return@launch
             val rendered = PhotoColorEngine.render(
                 source = src,
                 adjustments = st.adjustments,
                 lut = activeEditLut,
+                overlays = st.overlays,
                 watermark = st.watermarkConfig,
                 cameraLabel = "SonyFastConnect"
             )
@@ -191,6 +304,7 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
                         source = full,
                         adjustments = st.adjustments,
                         lut = activeEditLut,
+                        overlays = st.overlays,
                         watermark = st.watermarkConfig,
                         cameraLabel = "SonyFastConnect"
                     )
@@ -209,7 +323,160 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    // ==================== 2. COLLAGE ====================
+    // ==================== 2. LIVE PHOTO STUDIO (SINGLE + 3-IN-1 + PREVIEW) ====================
+
+    fun setLiveMode(mode: LiveLayoutMode) {
+        _uiState.update {
+            it.copy(
+                liveMode = mode,
+                liveBorder = if (mode == LiveLayoutMode.SINGLE) LiveBorderStyle.BORDERLESS else LiveBorderStyle.CINEMA_BLACK,
+                liveActiveSlotIndex = 0
+            )
+        }
+        scheduleLivePreview()
+    }
+
+    fun setLiveBorder(border: LiveBorderStyle) {
+        _uiState.update { it.copy(liveBorder = border) }
+        scheduleLivePreview()
+    }
+
+    fun selectLiveSlot(index: Int) {
+        _uiState.update { it.copy(liveActiveSlotIndex = index.coerceIn(0, 2)) }
+    }
+
+    fun loadLiveVideo(slotIndex: Int, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isBusy = true, statusMessage = "正在载入实况视频片段...") }
+            try {
+                val info = VideoToGifEngine.inspectVideo(getApplication(), uri, 0L)
+                _uiState.update { st ->
+                    val updated = st.liveSlots.mapIndexed { idx, slot ->
+                        if (idx == slotIndex) {
+                            slot.copy(
+                                uri = uri,
+                                durationMs = info.durationMs,
+                                startMs = 0L,
+                                previewFrame = info.previewBitmap
+                            )
+                        } else slot
+                    }
+                    st.copy(
+                        liveSlots = updated,
+                        isBusy = false,
+                        statusMessage = "已载入${st.liveSlots[slotIndex].title}（${String.format("%.1fs", info.durationMs / 1000f)}）"
+                    )
+                }
+                scheduleLivePreview()
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(isBusy = false, statusMessage = "载入视频失败：${e.message}") }
+            }
+        }
+    }
+
+    fun clearLiveSlot(slotIndex: Int) {
+        _uiState.update { st ->
+            val updated = st.liveSlots.mapIndexed { idx, slot ->
+                if (idx == slotIndex) slot.copy(uri = null, durationMs = 0L, startMs = 0L, previewFrame = null)
+                else slot
+            }
+            st.copy(liveSlots = updated)
+        }
+        scheduleLivePreview()
+    }
+
+    fun updateLiveSlotStartMs(slotIndex: Int, ms: Long) {
+        _uiState.update { st ->
+            val updated = st.liveSlots.mapIndexed { idx, slot ->
+                if (idx == slotIndex) {
+                    val maxS = (slot.durationMs - 500L).coerceAtLeast(0L)
+                    slot.copy(startMs = ms.coerceIn(0L, maxS))
+                } else slot
+            }
+            st.copy(liveSlots = updated)
+        }
+        scheduleLivePreview()
+    }
+
+    fun updateLiveDurationMs(ms: Long) {
+        _uiState.update { it.copy(liveClipDurationMs = ms.coerceIn(1500L, 5000L)) }
+        scheduleLivePreview()
+    }
+
+    fun updateLiveCoverRatio(ratio: Float) {
+        _uiState.update { it.copy(liveCoverRatio = ratio.coerceIn(0f, 1f)) }
+    }
+
+    fun updateLiveLook(look: BuiltInFilmLook) {
+        _uiState.update { it.copy(liveLook = look) }
+        scheduleLivePreview()
+    }
+
+    fun toggleLivePlay() {
+        _uiState.update { it.copy(isLivePlaying = !it.isLivePlaying) }
+    }
+
+    private fun scheduleLivePreview() {
+        livePreviewJob?.cancel()
+        livePreviewJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(120)
+            val st = _uiState.value
+            val hasVideo = if (st.liveMode == LiveLayoutMode.SINGLE) {
+                st.liveSlots.firstOrNull()?.uri != null
+            } else {
+                st.liveSlots.any { it.uri != null }
+            }
+            if (!hasVideo) {
+                _uiState.update { it.copy(livePreviewFrames = emptyList()) }
+                return@launch
+            }
+            runCatching {
+                val lut = CubeLut3D.builtIn(st.liveLook)
+                val frames = MotionPhotoEngine.renderPreviewSequence(
+                    context = getApplication(),
+                    slots = st.liveSlots,
+                    mode = st.liveMode,
+                    border = st.liveBorder,
+                    clipDurationMs = st.liveClipDurationMs,
+                    lut = lut,
+                    frameCount = 12
+                )
+                _uiState.update { it.copy(livePreviewFrames = frames) }
+            }
+        }
+    }
+
+    fun exportLivePhoto() {
+        val st = _uiState.value
+        if (st.isBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isBusy = true, progress = 0f, statusMessage = "正在合成标准 Android Live 实况图...") }
+            try {
+                val lut = CubeLut3D.builtIn(st.liveLook)
+                val fileName = MotionPhotoEngine.exportMotionPhotoToGallery(
+                    context = getApplication(),
+                    slots = st.liveSlots,
+                    mode = st.liveMode,
+                    border = st.liveBorder,
+                    clipDurationMs = st.liveClipDurationMs,
+                    coverRatio = st.liveCoverRatio,
+                    lut = lut,
+                    onProgress = { p -> _uiState.update { it.copy(progress = p) } }
+                )
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = 1f,
+                        statusMessage = "Live 实况图已保存到相册：$fileName"
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(isBusy = false, statusMessage = "实况图导出失败：${e.message}") }
+            }
+        }
+    }
+
+    // ==================== 3. COLLAGE ====================
 
     fun loadCollagePhotos(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -280,7 +547,7 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    // ==================== 3. VIDEO TO GIF & FRAME GRAB ====================
+    // ==================== 4. VIDEO TO GIF & FRAME GRAB ====================
 
     fun loadVideo(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -373,9 +640,7 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
                     fps = st.gifFps,
                     targetWidth = st.gifWidth,
                     lut = lut,
-                    onProgress = { p ->
-                        _uiState.update { it.copy(progress = p) }
-                    }
+                    onProgress = { p -> _uiState.update { it.copy(progress = p) } }
                 )
                 _uiState.update {
                     it.copy(

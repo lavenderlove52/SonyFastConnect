@@ -89,11 +89,12 @@ object PhotoColorEngine {
         return rotated
     }
 
-    /** Applies exposure/tone/color adjustments, optional 3D LUT with blend strength, and optional watermark/border. */
+    /** Applies exposure/tone/color adjustments, optional 3D LUT with blend strength, text/emoji overlays, and optional watermark/border. */
     fun render(
         source: Bitmap,
         adjustments: ColorAdjustments,
         lut: CubeLut3D?,
+        overlays: List<PhotoOverlayItem> = emptyList(),
         watermark: ExportWatermarkConfig = ExportWatermarkConfig(),
         cameraLabel: String = "SonyFastConnect"
     ): Bitmap {
@@ -232,6 +233,11 @@ object PhotoColorEngine {
 
         val graded = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         graded.setPixels(pixels, 0, w, 0, 0, w, h)
+
+        if (overlays.isNotEmpty()) {
+            val overlayCanvas = android.graphics.Canvas(graded)
+            PhotoOverlayRenderer.drawOverlays(overlayCanvas, w, h, overlays)
+        }
 
         if (watermark.isActive) {
             val today = java.text.SimpleDateFormat("yyyy.MM.dd", java.util.Locale.US).format(java.util.Date())
