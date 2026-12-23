@@ -42,8 +42,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.sonyfastconnect.android.creative.CreativeStudioViewModel
 import com.sonyfastconnect.android.gallery.GalleryViewModel
 import com.sonyfastconnect.android.monitor.MonitorViewModel
+import com.sonyfastconnect.android.ui.CreativeStudioScreen
 import com.sonyfastconnect.android.ui.GalleryScreen
 import com.sonyfastconnect.android.ui.MonitorScreen
 import com.sonyfastconnect.android.usb.AndroidUsbBulkTransport
@@ -53,6 +55,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val viewModel: MonitorViewModel by viewModels()
     private val galleryViewModel: GalleryViewModel by viewModels()
+    private val creativeViewModel: CreativeStudioViewModel by viewModels()
     private lateinit var usbManager: UsbManager
 
     private val cubeLutPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -131,24 +134,27 @@ class MainActivity : ComponentActivity() {
                     .safeDrawingPadding()
             ) {
                 Box(modifier = Modifier.weight(1f)) {
-                    if (selectedTab == 0) {
-                        MonitorScreen(
+                    when (selectedTab) {
+                        0 -> MonitorScreen(
                             viewModel = viewModel,
                             onScanUsb = { scanAndConnectSonyUsb() },
                             onPickCubeLut = { cubeLutPicker.launch(arrayOf("*/*")) }
                         )
-                    } else {
-                        GalleryScreen(
+                        1 -> GalleryScreen(
                             galleryViewModel = galleryViewModel,
                             session = viewModel.currentSession,
-                            isConnected = monitorState.isConnected,
+                            isConnected = monitorState.isConnected && !monitorState.isDemoMode,
                             activeLut = viewModel.currentActiveLut,
                             activeLookName = monitorState.activeLookName
+                        )
+                        else -> CreativeStudioScreen(
+                            viewModel = creativeViewModel,
+                            savedLuts = monitorState.savedLuts
                         )
                     }
                 }
 
-                // Bottom Tab Bar (pauses LiveView automatically when entering USB Gallery for full bandwidth)
+                // Bottom Tab Bar (pauses LiveView automatically when leaving Monitor tab)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -157,7 +163,7 @@ class MainActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val tabs = listOf("USB 监视器 & 遥控", "USB 有线相册")
+                    val tabs = listOf("监视器 & 遥控", "USB 相册", "创作暗房")
                     tabs.forEachIndexed { idx, title ->
                         val active = selectedTab == idx
                         Text(
@@ -169,14 +175,14 @@ class MainActivity : ComponentActivity() {
                                 .clickable {
                                     if (selectedTab != idx) {
                                         selectedTab = idx
-                                        if (idx == 1) {
-                                            viewModel.pauseLiveViewForGallery()
-                                        } else {
+                                        if (idx == 0) {
                                             viewModel.resumeLiveViewFromGallery()
+                                        } else {
+                                            viewModel.pauseLiveViewForGallery()
                                         }
                                     }
                                 }
-                                .padding(horizontal = 20.dp, vertical = 4.dp)
+                                .padding(horizontal = 14.dp, vertical = 4.dp)
                         )
                     }
                 }

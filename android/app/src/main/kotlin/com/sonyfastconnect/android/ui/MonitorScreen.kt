@@ -328,6 +328,13 @@ private fun ViewfinderBox(
                 ) {
                     Text("扫描并连接 USB 相机", fontWeight = FontWeight.SemiBold)
                 }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { viewModel.startDemoMode() },
+                    colors = ButtonDefaults.buttonColors(containerColor = CameraGold, contentColor = Color.Black)
+                ) {
+                    Text("离线演示模式（无相机体验）", fontWeight = FontWeight.SemiBold)
+                }
             }
         }
 

@@ -25,6 +25,7 @@ import java.io.File
 
 data class MonitorUiState(
     val isConnected: Boolean = false,
+    val isDemoMode: Boolean = false,
     val isConnecting: Boolean = false,
     val connectedDeviceId: Int? = null,
     val deviceSummary: UsbCameraDeviceSummary? = null,
@@ -102,11 +103,31 @@ class MonitorViewModel : ViewModel() {
             )
         }
 
-        val activeSession = session ?: run {
+        val activeSession = session
+        if (activeSession == null && !_uiState.value.isDemoMode) {
             _uiState.update { it.copy(statusText = "已应用监看偏好「${preset.name}」（连接相机后可自动下发机身参数）") }
             return
         }
         if (_uiState.value.isApplyingPreset) return
+
+        if (activeSession == null && _uiState.value.isDemoMode) {
+            val nextProps = _uiState.value.properties.toMutableMap()
+            var applied = 0
+            for ((code, target) in preset.propertyTargets) {
+                val prop = nextProps[code] ?: continue
+                val chosen = BuiltInCameraPresets.nearestSettableValue(prop, target) ?: continue
+                nextProps[code] = prop.copy(currentInt = chosen)
+                applied++
+            }
+            _uiState.update {
+                it.copy(
+                    properties = nextProps,
+                    statusText = "演示模式已套用「${preset.name}」：${applied} 项参数生效"
+                )
+            }
+            return
+        }
+        val realSession = activeSession ?: return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isApplyingPreset = true, statusText = "正在一键套用「${preset.name}」...") }
@@ -131,7 +152,7 @@ class MonitorViewModel : ViewModel() {
                         applied++
                         continue
                     }
-                    val ok = runCatching { activeSession.setProperty(prop, chosen) }.isSuccess
+                    val ok = runCatching { realSession.setProperty(prop, chosen) }.isSuccess
                     if (ok) applied++ else skipped++
                 }
                 refreshProperties()
@@ -205,6 +226,25 @@ class MonitorViewModel : ViewModel() {
         _uiState.update { it.copy(statusText = "已切换至 MF 锁定当前焦距") }
     }
 
+    /** Starts an offline animated demo feed so users can explore the pro monitor without a camera. */
+    fun startDemoMode() {
+        viewModelScope.launch {
+            disconnectInternal(force = false)
+            _uiState.update {
+                it.copy(
+                    isConnected = true,
+                    isDemoMode = true,
+                    isConnecting = false,
+                    connectedDeviceId = null,
+                    deviceSummary = UsbCameraDeviceSummary("Sony", "α6400 演示模式", "DEMO"),
+                    properties = DemoLiveViewGenerator.createMockProperties(),
+                    statusText = "已进入离线演示模式（可体验全部 LUT / 峰值 / 斑马 / 参数）"
+                )
+            }
+            startDemoLiveViewLoop()
+        }
+    }
+
     fun connectUsbDevice(usbManager: UsbManager, device: UsbDevice) {
         if (_uiState.value.isConnecting) return
         viewModelScope.launch {
@@ -223,6 +263,7 @@ class MonitorViewModel : ViewModel() {
                 _uiState.update {
                     it.copy(
                         isConnected = true,
+                        isDemoMode = false,
                         isConnecting = false,
                         connectedDeviceId = device.deviceId,
                         deviceSummary = summary,
@@ -319,8 +360,12 @@ class MonitorViewModel : ViewModel() {
 
     fun resumeLiveViewFromGallery() {
         pausedForGallery = false
-        if (session?.isConnected == true && !pausedForBackground && liveViewJob == null) {
-            startLiveViewLoop()
+        if (!pausedForBackground && liveViewJob == null) {
+            if (session?.isConnected == true) {
+                startLiveViewLoop()
+            } else if (_uiState.value.isDemoMode) {
+                startDemoLiveViewLoop()
+            }
         }
     }
 
@@ -335,6 +380,8 @@ class MonitorViewModel : ViewModel() {
         if (session?.isConnected == true) {
             if (!pausedForGallery && liveViewJob == null) startLiveViewLoop()
             if (propertyPollJob == null) startPropertyPollLoop()
+        } else if (_uiState.value.isDemoMode) {
+            if (!pausedForGallery && liveViewJob == null) startDemoLiveViewLoop()
         }
     }
 
@@ -414,8 +461,14 @@ class MonitorViewModel : ViewModel() {
     }
 
     fun setPropertyValue(code: Int, newValue: Long) {
-        val activeSession = session ?: return
         val prop = _uiState.value.properties[code] ?: return
+        if (_uiState.value.isDemoMode && session == null) {
+            val next = _uiState.value.properties.toMutableMap()
+            next[code] = prop.copy(currentInt = newValue)
+            _uiState.update { it.copy(properties = next, statusText = "演示参数已更新：${next[code]?.formattedCurrentValue()}") }
+            return
+        }
+        val activeSession = session ?: return
         viewModelScope.launch {
             try {
                 activeSession.setProperty(prop, newValue)
@@ -427,6 +480,10 @@ class MonitorViewModel : ViewModel() {
     }
 
     fun triggerShutter() {
+        if (_uiState.value.isDemoMode && session == null) {
+            _uiState.update { it.copy(statusText = "演示模式：咔嚓！已模拟释放快门") }
+            return
+        }
         val activeSession = session ?: return
         if (_uiState.value.isBusyAction) return
         viewModelScope.launch {
@@ -443,6 +500,17 @@ class MonitorViewModel : ViewModel() {
     }
 
     fun toggleRecord() {
+        if (_uiState.value.isDemoMode && session == null) {
+            val nextRec = !_uiState.value.isRecording
+            _uiState.update {
+                it.copy(
+                    isRecording = nextRec,
+                    statusText = if (nextRec) "演示模式：开始模拟录影" else "演示模式：已停止录影"
+                )
+            }
+            if (nextRec) startRecordingTimer() else stopRecordingTimer()
+            return
+        }
         val activeSession = session ?: return
         if (_uiState.value.isBusyAction) return
         viewModelScope.launch {
@@ -460,6 +528,10 @@ class MonitorViewModel : ViewModel() {
     }
 
     fun stepManualFocus(step: Int) {
+        if (_uiState.value.isDemoMode && session == null) {
+            _uiState.update { it.copy(statusText = "演示模式：MF 微调 ${if (step > 0) "+$step" else "$step"}") }
+            return
+        }
         val activeSession = session ?: return
         viewModelScope.launch {
             try {
@@ -471,16 +543,22 @@ class MonitorViewModel : ViewModel() {
     }
 
     fun touchFocus(nx: Float, ny: Float) {
-        val activeSession = session ?: return
+        val isDemo = _uiState.value.isDemoMode && session == null
+        val activeSession = session
+        if (!isDemo && activeSession == null) return
         focusFadeJob?.cancel()
         _uiState.update { it.copy(focusPoint = nx to ny, hasTouchTracking = true) }
         focusFadeJob = viewModelScope.launch {
             delay(2500)
             _uiState.update { it.copy(focusPoint = null) }
         }
+        if (isDemo) {
+            _uiState.update { it.copy(statusText = String.format("演示触控对焦：(%.0f%%, %.0f%%)", nx * 100f, ny * 100f)) }
+            return
+        }
         viewModelScope.launch {
             try {
-                activeSession.setTouchFocus(nx, ny)
+                activeSession!!.setTouchFocus(nx, ny)
                 _uiState.update { it.copy(statusText = "触控对焦完成") }
             } catch (e: Throwable) {
                 _uiState.update { it.copy(statusText = "触控对焦不支持或失败：${e.message}") }
@@ -489,6 +567,10 @@ class MonitorViewModel : ViewModel() {
     }
 
     fun cancelTouchTracking() {
+        if (_uiState.value.isDemoMode && session == null) {
+            _uiState.update { it.copy(hasTouchTracking = false, focusPoint = null, statusText = "演示模式：已取消追踪对焦") }
+            return
+        }
         val activeSession = session ?: return
         viewModelScope.launch {
             activeSession.cancelTouchTracking()
@@ -527,6 +609,59 @@ class MonitorViewModel : ViewModel() {
         recordingTimerJob?.cancel()
         recordingTimerJob = null
         _uiState.update { it.copy(recordingSeconds = 0) }
+    }
+
+    private fun startDemoLiveViewLoop() {
+        if (pausedForGallery || pausedForBackground) return
+        liveViewJob?.cancel()
+        liveViewJob = viewModelScope.launch(Dispatchers.Default) {
+            val generator = DemoLiveViewGenerator()
+            val processor = LiveViewMonitorProcessor()
+            var tick = 0L
+            var frameCount = 0
+            var windowStart = SystemClock.elapsedRealtime()
+
+            while (isActive && !pausedForGallery && !pausedForBackground && _uiState.value.isDemoMode) {
+                val st = _uiState.value
+                val targetFps = st.maxFps.coerceIn(10, 30)
+                val frameStart = SystemClock.elapsedRealtime()
+                val evRaw = st.properties[SonyPropertyCode.EXPOSURE_BIAS]?.currentInt ?: 0L
+                val rawFrame = generator.renderFrame(tick++, evRaw)
+                val processed = processor.process(
+                    src = rawFrame,
+                    lut = activeLut,
+                    enablePeaking = st.showFocusPeaking,
+                    enableZebra = st.showZebra,
+                    enableHistogram = st.showHistogram,
+                    targetFps = targetFps
+                )
+                frameCount++
+                val now = SystemClock.elapsedRealtime()
+                var computedFps: Int? = null
+                if (now - windowStart >= 1000L) {
+                    computedFps = ((frameCount * 1000.0) / (now - windowStart)).toInt()
+                    frameCount = 0
+                    windowStart = now
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        liveFrame = processed.bitmap,
+                        frameVersion = cur.frameVersion + 1L,
+                        fps = computedFps ?: cur.fps,
+                        histogramBins = if (cur.showHistogram) {
+                            processed.histogramBins ?: cur.histogramBins
+                        } else {
+                            null
+                        }
+                    )
+                }
+                val minIntervalMs = 1000L / targetFps
+                val elapsed = SystemClock.elapsedRealtime() - frameStart
+                if (elapsed < minIntervalMs) {
+                    delay(minIntervalMs - elapsed)
+                }
+            }
+        }
     }
 
     private fun startLiveViewLoop() {
