@@ -436,7 +436,7 @@ object MotionPhotoEngine {
 
     private fun drawCenterCrop(canvas: Canvas, bmp: Bitmap, dst: RectF, paint: Paint) {
         val dstAspect = dst.width() / dst.height().coerceAtLeast(1f)
-        val srcAspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1f)
+        val srcAspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1)
         val srcRect = if (srcAspect > dstAspect) {
             val cropW = (bmp.height * dstAspect).roundToInt().coerceIn(1, bmp.width)
             val left = (bmp.width - cropW) / 2
