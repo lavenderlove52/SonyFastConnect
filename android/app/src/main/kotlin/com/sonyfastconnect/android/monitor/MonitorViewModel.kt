@@ -335,10 +335,68 @@ class MonitorViewModel : ViewModel() {
         _uiState.update {
             val next = when {
                 it.zoomScale < 1.5f -> 2f
-                it.zoomScale < 3.0f -> 4f
+                it.zoomScale < 3.5f -> 4f
                 else -> 1f
             }
             it.copy(zoomScale = next, panX = if (next <= 1.01f) 0f else it.panX, panY = if (next <= 1.01f) 0f else it.panY)
+        }
+    }
+
+    fun toggleDoubleTapZoom() {
+        _uiState.update {
+            val next = if (it.zoomScale > 1.2f) 1f else 2.5f
+            it.copy(zoomScale = next, panX = 0f, panY = 0f)
+        }
+    }
+
+    fun applyZoomAndPan(
+        zoomChange: Float,
+        panDx: Float,
+        panDy: Float,
+        containerW: Float,
+        containerH: Float
+    ) {
+        _uiState.update {
+            val nextScale = (it.zoomScale * zoomChange).coerceIn(1f, 5f)
+            if (nextScale <= 1.01f) {
+                it.copy(zoomScale = 1f, panX = 0f, panY = 0f)
+            } else {
+                val maxOffX = containerW * (nextScale - 1f) / 2f
+                val maxOffY = containerH * (nextScale - 1f) / 2f
+                it.copy(
+                    zoomScale = nextScale,
+                    panX = (it.panX + panDx).coerceIn(-maxOffX, maxOffX),
+                    panY = (it.panY + panDy).coerceIn(-maxOffY, maxOffY)
+                )
+            }
+        }
+    }
+
+    /** Cycles focus area size (点:S -> 点:M -> 点:L -> 扩展点 -> 区 -> 广域) and shows the resized reticle briefly. */
+    fun cycleFocusAreaSize() {
+        val prop = _uiState.value.properties[SonyPropertyCode.FOCUS_AREA]
+        if (prop == null || !prop.isInteractive) {
+            _uiState.update { it.copy(statusText = "当前模式不支持远程调整对焦区域") }
+            return
+        }
+        val preferredOrder = listOf(0x0101L, 0x0102L, 0x0103L, 0x0104L, 0x0002L, 0x0001L)
+        val available = preferredOrder.filter { it in prop.settableValues }.ifEmpty { prop.settableValues }
+        if (available.isEmpty()) return
+        val idx = available.indexOf(prop.currentInt)
+        val next = available[(idx + 1) % available.size]
+        setPropertyValue(SonyPropertyCode.FOCUS_AREA, next)
+        // Briefly preview the focus reticle at the current focus point (or center) so the user sees the new box size
+        focusFadeJob?.cancel()
+        val previewPt = _uiState.value.focusPoint ?: (0.5f to 0.5f)
+        _uiState.update {
+            it.copy(
+                focusPoint = previewPt,
+                statusText = "对焦区域已切换：${SonyDeviceProperty.format(SonyPropertyCode.FOCUS_AREA, next)}"
+            )
+        }
+        focusFadeJob = viewModelScope.launch {
+            delay(2500)
+            _uiState.update { it.copy(focusPoint = null) }
         }
     }
 

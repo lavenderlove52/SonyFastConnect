@@ -8,8 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,8 +62,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.sonyfastconnect.android.monitor.BuiltInFilmLook
 import com.sonyfastconnect.android.monitor.MonitorUiState
 import com.sonyfastconnect.android.monitor.MonitorViewModel
@@ -250,52 +253,69 @@ private fun ViewfinderBox(
                 if (state.isRecording) Modifier.border(2.5.dp, borderColor, RoundedCornerShape(12.dp))
                 else Modifier
             )
-            .pointerInput(state.isConnected, state.zoomScale, state.panX, state.panY, frame?.width, frame?.height) {
-                if (!state.isConnected || frame == null) return@pointerInput
-                detectTapGestures { tap ->
-                    val rect = fittedImageRect(
-                        containerW = size.width.toFloat(),
-                        containerH = size.height.toFloat(),
-                        imgW = frame.width.toFloat(),
-                        imgH = frame.height.toFloat()
-                    )
-                    // Invert zoom + pan transform around container center
-                    val cx = size.width / 2f
-                    val cy = size.height / 2f
-                    val unzoomedX = (tap.x - cx - state.panX) / state.zoomScale + cx
-                    val unzoomedY = (tap.y - cy - state.panY) / state.zoomScale + cy
-                    if (rect.width > 1f && rect.height > 1f && rect.contains(Offset(unzoomedX, unzoomedY))) {
-                        val nx = ((unzoomedX - rect.left) / rect.width).coerceIn(0f, 1f)
-                        val ny = ((unzoomedY - rect.top) / rect.height).coerceIn(0f, 1f)
-                        viewModel.touchFocus(nx, ny)
+            .pointerInput(state.isConnected, frame?.width, frame?.height) {
+                if (!state.isConnected) return@pointerInput
+                detectTransformGestures { _, pan, zoom, _ ->
+                    if (zoom != 1f || pan != Offset.Zero) {
+                        viewModel.applyZoomAndPan(
+                            zoomChange = zoom,
+                            panDx = pan.x,
+                            panDy = pan.y,
+                            containerW = size.width.toFloat(),
+                            containerH = size.height.toFloat()
+                        )
                     }
                 }
             }
-            .pointerInput(state.isConnected, state.zoomScale) {
-                if (!state.isConnected || state.zoomScale <= 1.01f) return@pointerInput
-                detectDragGestures { change, dragAmount ->
-                    change.consume()
-                    val maxOffX = size.width * (state.zoomScale - 1f) / 2f
-                    val maxOffY = size.height * (state.zoomScale - 1f) / 2f
-                    viewModel.updateZoomPan(dragAmount.x, dragAmount.y, maxOffX, maxOffY)
-                }
+            .pointerInput(state.isConnected, state.zoomScale, state.panX, state.panY, frame?.width, frame?.height) {
+                if (!state.isConnected || frame == null) return@pointerInput
+                detectTapGestures(
+                    onDoubleTap = { viewModel.toggleDoubleTapZoom() },
+                    onTap = { tap ->
+                        val rect = fittedImageRect(
+                            containerW = size.width.toFloat(),
+                            containerH = size.height.toFloat(),
+                            imgW = frame.width.toFloat(),
+                            imgH = frame.height.toFloat()
+                        )
+                        // Invert zoom + pan transform around container center
+                        val cx = size.width / 2f
+                        val cy = size.height / 2f
+                        val unzoomedX = (tap.x - cx - state.panX) / state.zoomScale + cx
+                        val unzoomedY = (tap.y - cy - state.panY) / state.zoomScale + cy
+                        if (rect.width > 1f && rect.height > 1f && rect.contains(Offset(unzoomedX, unzoomedY))) {
+                            val nx = ((unzoomedX - rect.left) / rect.width).coerceIn(0f, 1f)
+                            val ny = ((unzoomedY - rect.top) / rect.height).coerceIn(0f, 1f)
+                            viewModel.touchFocus(nx, ny)
+                        }
+                    }
+                )
             },
         contentAlignment = Alignment.Center
     ) {
         if (frame != null) {
-            key(state.frameVersion) {
-                Image(
-                    bitmap = frame.asImageBitmap(),
-                    contentDescription = "Sony USB LiveView",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = state.zoomScale,
-                            scaleY = state.zoomScale,
-                            translationX = state.panX,
-                            translationY = state.panY
-                        )
+            // Draw directly on Canvas without key() teardown to eliminate 30fps recomposition flicker
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = state.zoomScale,
+                        scaleY = state.zoomScale,
+                        translationX = state.panX,
+                        translationY = state.panY
+                    )
+            ) {
+                // Read frameVersion inside draw scope so Compose invalidates draw in-place
+                @Suppress("UNUSED_VARIABLE")
+                val v = state.frameVersion
+                val rect = fittedImageRect(size.width, size.height, frame.width.toFloat(), frame.height.toFloat())
+                drawImage(
+                    image = frame.asImageBitmap(),
+                    dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
+                    dstSize = IntSize(
+                        rect.width.roundToInt().coerceAtLeast(1),
+                        rect.height.roundToInt().coerceAtLeast(1)
+                    )
                 )
             }
         } else if (state.isConnecting) {
@@ -338,8 +358,9 @@ private fun ViewfinderBox(
             }
         }
 
-        // Touch AF gold reticle projected onto exact fitted + zoomed + panned image rect
+        // Touch AF gold reticle projected onto exact fitted + zoomed + panned image rect, sized by FOCUS_AREA
         val focus = state.focusPoint
+        val focusAreaRaw = (state.properties[SonyPropertyCode.FOCUS_AREA]?.currentInt ?: 0x0102L).toInt() and 0xFFFF
         if (focus != null && frame != null) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val rect = fittedImageRect(size.width, size.height, frame.width.toFloat(), frame.height.toFloat())
@@ -349,13 +370,33 @@ private fun ViewfinderBox(
                 val cy = size.height / 2f
                 val drawX = (rawX - cx) * state.zoomScale + cx + state.panX
                 val drawY = (rawY - cy) * state.zoomScale + cy + state.panY
-                val boxW = 64.dp.toPx()
+                val boxDp = when (focusAreaRaw) {
+                    0x0105, 0x0208 -> 34.dp
+                    0x0101, 0x0204 -> 46.dp
+                    0x0102, 0x0205, 0x0003, 0x0203 -> 68.dp
+                    0x0104, 0x0207 -> 84.dp
+                    0x0103, 0x0206 -> 98.dp
+                    0x0002, 0x0202 -> 128.dp
+                    0x0001, 0x0201 -> 172.dp
+                    else -> 68.dp
+                }
+                val boxW = boxDp.toPx()
                 drawRect(
                     color = CameraGold,
                     topLeft = Offset(drawX - boxW / 2f, drawY - boxW / 2f),
                     size = Size(boxW, boxW),
                     style = Stroke(width = 2.dp.toPx())
                 )
+                // Inner center dot for expanded/zone/wide areas
+                if (boxDp >= 84.dp) {
+                    val innerW = 24.dp.toPx()
+                    drawRect(
+                        color = CameraGold.copy(alpha = 0.7f),
+                        topLeft = Offset(drawX - innerW / 2f, drawY - innerW / 2f),
+                        size = Size(innerW, innerW),
+                        style = Stroke(width = 1.2.dp.toPx())
+                    )
+                }
             }
         }
 
@@ -413,10 +454,17 @@ private fun ViewfinderBox(
                     .padding(8.dp)
             ) {
                 HudAssistPill(
-                    label = if (state.zoomScale > 1f) "${state.zoomScale.toInt()}×" else "放大",
-                    active = state.zoomScale > 1f,
+                    label = if (state.zoomScale > 1.05f) String.format("%.1f×", state.zoomScale) else "放大",
+                    active = state.zoomScale > 1.05f,
                     activeColor = CameraGold,
                     onClick = { viewModel.cycleZoom() }
+                )
+                val areaLabel = state.properties[SonyPropertyCode.FOCUS_AREA]?.formattedCurrentValue() ?: "对焦区"
+                HudAssistPill(
+                    label = areaLabel,
+                    active = true,
+                    activeColor = Color(0xFF26A69A),
+                    onClick = { viewModel.cycleFocusAreaSize() }
                 )
                 HudAssistPill(
                     label = "直方图",

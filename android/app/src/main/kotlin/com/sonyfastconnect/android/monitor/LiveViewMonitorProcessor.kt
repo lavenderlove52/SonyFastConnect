@@ -18,8 +18,8 @@ data class MonitorProcessedFrame(
 class LiveViewMonitorProcessor {
     private var pixels: IntArray = IntArray(0)
     private var luma: ByteArray = ByteArray(0)
-    // 2-slot double-buffered output bitmaps eliminate ~160 MB/s per-frame GC churn at 30fps.
-    private var outputPool: Array<Bitmap?> = arrayOfNulls(2)
+    // 3-slot triple-buffered output bitmaps eliminate ~160 MB/s GC churn and prevent RenderThread flicker.
+    private var outputPool: Array<Bitmap?> = arrayOfNulls(3)
     private var poolIdx: Int = 0
     private var lastW: Int = 0
     private var lastH: Int = 0
@@ -134,7 +134,7 @@ class LiveViewMonitorProcessor {
             }
         }
 
-        val slot = poolIdx and 1
+        val slot = poolIdx % outputPool.size
         poolIdx++
         var out = outputPool[slot]
         if (out == null || out.isRecycled || out.width != w || out.height != h) {

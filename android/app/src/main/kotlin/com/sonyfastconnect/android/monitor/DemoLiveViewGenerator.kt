@@ -21,8 +21,10 @@ import kotlin.math.sin
 class DemoLiveViewGenerator {
     private val width = 960
     private val height = 640
-    private val buffer = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    private val canvas = Canvas(buffer)
+    // 3-slot ring buffer prevents RenderThread from reading a bitmap while Canvas is redrawing it (zero flicker).
+    private val buffers = Array(3) { Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) }
+    private val canvases = Array(3) { Canvas(buffers[it]) }
+    private var slotIdx = 0
 
     private val skyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val roadPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -50,6 +52,11 @@ class DemoLiveViewGenerator {
     )
 
     fun renderFrame(tick: Long, evBiasRaw: Long = 0L): Bitmap {
+        val idx = slotIdx
+        slotIdx = (slotIdx + 1) % buffers.size
+        val buffer = buffers[idx]
+        val canvas = canvases[idx]
+
         val t = tick * 0.045f
         val evFactor = (1f + (evBiasRaw.toFloat() / 3000f) * 0.45f).coerceIn(0.45f, 1.55f)
 
@@ -80,8 +87,8 @@ class DemoLiveViewGenerator {
         canvas.drawOval(cloudOffset + 55f, 62f, cloudOffset + 210f, 118f, shapePaint)
 
         // 2. Layered mountains (sharp edges for Focus Peaking test)
-        drawMountain(baseY = height * 0.56f, peakOffset = 0f, color = scaleColor(Color.rgb(54, 72, 98), evFactor))
-        drawMountain(baseY = height * 0.59f, peakOffset = 180f, color = scaleColor(Color.rgb(34, 48, 66), evFactor))
+        drawMountain(canvas, baseY = height * 0.56f, peakOffset = 0f, color = scaleColor(Color.rgb(54, 72, 98), evFactor))
+        drawMountain(canvas, baseY = height * 0.59f, peakOffset = 180f, color = scaleColor(Color.rgb(34, 48, 66), evFactor))
 
         // 3. Scenic highway foreground (simulating car POV road!)
         roadPaint.shader = LinearGradient(
@@ -141,7 +148,7 @@ class DemoLiveViewGenerator {
         return buffer
     }
 
-    private fun drawMountain(baseY: Float, peakOffset: Float, color: Int) {
+    private fun drawMountain(canvas: Canvas, baseY: Float, peakOffset: Float, color: Int) {
         val path = Path().apply {
             moveTo(0f, baseY)
             lineTo(140f + peakOffset * 0.2f, baseY - 125f)
@@ -216,8 +223,8 @@ class DemoLiveViewGenerator {
                 ),
                 SonyPropertyCode.FOCUS_AREA to prop(
                     SonyPropertyCode.FOCUS_AREA,
-                    0x0001L,
-                    listOf(0x0001L, 0x0002L, 0x0003L, 0x0102L, 0x0202L)
+                    0x0102L,
+                    listOf(0x0101L, 0x0102L, 0x0103L, 0x0104L, 0x0002L, 0x0001L, 0x0003L, 0x0204L, 0x0205L, 0x0206L)
                 ),
                 SonyPropertyCode.DRIVE_MODE to prop(
                     SonyPropertyCode.DRIVE_MODE,
