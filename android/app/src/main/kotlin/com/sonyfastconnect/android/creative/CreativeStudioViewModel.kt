@@ -57,6 +57,8 @@ data class CreativeUiState(
     val liveClipDurationMs: Long = 3000L,
     val liveCoverRatio: Float = 0.5f,
     val liveLook: BuiltInFilmLook = BuiltInFilmLook.NONE,
+    val liveOverlays: List<PhotoOverlayItem> = emptyList(),
+    val liveSelectedOverlayId: String? = null,
     val livePreviewFrames: List<Bitmap> = emptyList(),
     val isLivePlaying: Boolean = true,
 
@@ -421,6 +423,8 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
                 liveClipDurationMs = 3000L,
                 liveCoverRatio = 0.5f,
                 liveLook = BuiltInFilmLook.NONE,
+                liveOverlays = emptyList(),
+                liveSelectedOverlayId = null,
                 livePreviewFrames = emptyList(),
                 isLivePlaying = true,
                 statusMessage = "已放弃当前实况草稿"
@@ -459,6 +463,57 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         _uiState.update { it.copy(isLivePlaying = !it.isLivePlaying) }
     }
 
+    fun addLiveTextOverlay(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val item = PhotoOverlayItem(content = clean, isEmoji = false)
+        _uiState.update {
+            it.copy(
+                liveOverlays = it.liveOverlays + item,
+                liveSelectedOverlayId = item.id,
+                statusMessage = "已为实况图添加艺术文字（可在画面上拖动位置）"
+            )
+        }
+        scheduleLivePreview()
+    }
+
+    fun addLiveEmojiOverlay(emoji: String) {
+        val item = PhotoOverlayItem(content = emoji, isEmoji = true, scale = 1.1f)
+        _uiState.update {
+            it.copy(
+                liveOverlays = it.liveOverlays + item,
+                liveSelectedOverlayId = item.id,
+                statusMessage = "已为实况图添加贴纸 $emoji"
+            )
+        }
+        scheduleLivePreview()
+    }
+
+    fun selectLiveOverlay(id: String?) {
+        _uiState.update { it.copy(liveSelectedOverlayId = id) }
+    }
+
+    fun updateSelectedLiveOverlay(transform: (PhotoOverlayItem) -> PhotoOverlayItem) {
+        val selId = _uiState.value.liveSelectedOverlayId ?: return
+        _uiState.update { st ->
+            st.copy(liveOverlays = st.liveOverlays.map { if (it.id == selId) transform(it) else it })
+        }
+        scheduleLivePreview()
+    }
+
+    fun deleteSelectedLiveOverlay() {
+        val selId = _uiState.value.liveSelectedOverlayId ?: return
+        _uiState.update { st ->
+            val remaining = st.liveOverlays.filterNot { it.id == selId }
+            st.copy(
+                liveOverlays = remaining,
+                liveSelectedOverlayId = remaining.lastOrNull()?.id,
+                statusMessage = "已删除实况图文字层"
+            )
+        }
+        scheduleLivePreview()
+    }
+
     private fun scheduleLivePreview() {
         livePreviewJob?.cancel()
         livePreviewJob = viewModelScope.launch(Dispatchers.IO) {
@@ -482,6 +537,7 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
                     border = st.liveBorder,
                     clipDurationMs = st.liveClipDurationMs,
                     lut = lut,
+                    overlays = st.liveOverlays,
                     frameCount = 12
                 )
                 _uiState.update { it.copy(livePreviewFrames = frames) }
@@ -504,6 +560,7 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
                     clipDurationMs = st.liveClipDurationMs,
                     coverRatio = st.liveCoverRatio,
                     lut = lut,
+                    overlays = st.liveOverlays,
                     onProgress = { p -> _uiState.update { it.copy(progress = p) } }
                 )
                 _uiState.update {

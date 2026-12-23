@@ -541,6 +541,9 @@ private fun LivePhotoPane(
 ) {
     val frames = state.livePreviewFrames
     var playIndex by remember { mutableIntStateOf(0) }
+    var liveEditorMode by remember { mutableIntStateOf(0) } // 0 = 片段/滤镜, 1 = 艺术文字
+    var liveTextDraft by remember { mutableStateOf("") }
+    val selectedLiveOverlay = state.liveOverlays.firstOrNull { it.id == state.liveSelectedOverlayId }
 
     LaunchedEffect(frames.size, state.isLivePlaying, state.liveClipDurationMs) {
         if (frames.isEmpty() || !state.isLivePlaying) return@LaunchedEffect
@@ -559,13 +562,28 @@ private fun LivePhotoPane(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Animated Live Photo preview canvas
+        // Animated Live Photo preview canvas (supports finger drag to position text when in text mode)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .clip(RoundedCornerShape(12.dp))
-                .background(StudioCard),
+                .background(StudioCard)
+                .pointerInput(liveEditorMode, state.liveSelectedOverlayId, frames.isNotEmpty()) {
+                    if (liveEditorMode != 1 || state.liveSelectedOverlayId == null || frames.isEmpty()) return@pointerInput
+                    detectTransformGestures { _, pan, _, _ ->
+                        if (pan != Offset.Zero) {
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            viewModel.updateSelectedLiveOverlay { item ->
+                                item.copy(
+                                    normX = (item.normX + pan.x / w).coerceIn(0.05f, 0.95f),
+                                    normY = (item.normY + pan.y / h).coerceIn(0.05f, 0.95f)
+                                )
+                            }
+                        }
+                    }
+                },
             contentAlignment = Alignment.Center
         ) {
             if (frames.isNotEmpty()) {
@@ -618,18 +636,117 @@ private fun LivePhotoPane(
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            StudioPill("片段 & 滤镜", liveEditorMode == 0) { liveEditorMode = 0 }
+            StudioPill("艺术文字 / 贴纸 (${state.liveOverlays.size})", liveEditorMode == 1) { liveEditorMode = 1 }
+        }
+        Spacer(Modifier.height(6.dp))
 
         // Controls card
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(235.dp)
+                .height(225.dp)
                 .background(StudioCard, RoundedCornerShape(10.dp))
                 .verticalScroll(rememberScrollState())
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (liveEditorMode == 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = liveTextDraft,
+                        onValueChange = { liveTextDraft = it },
+                        label = { Text("给实况图添加艺术文字", fontSize = 11.sp) },
+                        singleLine = true,
+                        colors = darkTextFieldColors(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            viewModel.addLiveTextOverlay(liveTextDraft)
+                            liveTextDraft = ""
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioGold, contentColor = Color.Black)
+                    ) { Text("添加", fontWeight = FontWeight.Bold) }
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(PhotoOverlayRenderer.quickEmojis) { emoji ->
+                        StudioPill(emoji, active = false) { viewModel.addLiveEmojiOverlay(emoji) }
+                    }
+                }
+                if (state.liveOverlays.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(state.liveOverlays, key = { it.id }) { item ->
+                            StudioPill(item.content.take(8), item.id == state.liveSelectedOverlayId) {
+                                viewModel.selectLiveOverlay(item.id)
+                            }
+                        }
+                        if (selectedLiveOverlay != null) {
+                            item {
+                                StudioPill("删除当前", active = false) { viewModel.deleteSelectedLiveOverlay() }
+                            }
+                        }
+                    }
+                }
+                if (selectedLiveOverlay != null) {
+                    Text("提示：单指在上方实况画面上直接拖动即可移动文字位置", color = StudioGold, fontSize = 10.sp)
+                    if (!selectedLiveOverlay.isEmoji) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(PhotoTextFontStyle.entries) { font ->
+                                StudioPill(font.label, selectedLiveOverlay.fontStyle == font) {
+                                    viewModel.updateSelectedLiveOverlay { it.copy(fontStyle = font) }
+                                }
+                            }
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(PhotoTextDirection.entries) { dir ->
+                                StudioPill(dir.label, selectedLiveOverlay.direction == dir) {
+                                    viewModel.updateSelectedLiveOverlay { it.copy(direction = dir) }
+                                }
+                            }
+                            item {
+                                StudioPill("底框", selectedLiveOverlay.hasBackground) {
+                                    viewModel.updateSelectedLiveOverlay { it.copy(hasBackground = !it.hasBackground) }
+                                }
+                            }
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(PhotoTextSwatch.entries) { sw ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(sw.argb))
+                                        .border(
+                                            width = if (selectedLiveOverlay.swatch == sw) 2.5.dp else 1.dp,
+                                            color = if (selectedLiveOverlay.swatch == sw) StudioGold else Color.White.copy(alpha = 0.4f),
+                                            shape = CircleShape
+                                        )
+                                        .clickable { viewModel.updateSelectedLiveOverlay { it.copy(swatch = sw) } }
+                                )
+                            }
+                        }
+                    }
+                    StudioSliderRow("字号", String.format("%.1f×", selectedLiveOverlay.scale), selectedLiveOverlay.scale, 0.4f..3.0f) { v ->
+                        viewModel.updateSelectedLiveOverlay { it.copy(scale = v) }
+                    }
+                    StudioSliderRow("旋转", "${selectedLiveOverlay.rotationDeg.toInt()}°", selectedLiveOverlay.rotationDeg, -180f..180f) { v ->
+                        viewModel.updateSelectedLiveOverlay { it.copy(rotationDeg = v) }
+                    }
+                    StudioSliderRow("透明度", "${(selectedLiveOverlay.opacity * 100).toInt()}%", selectedLiveOverlay.opacity, 0.2f..1f) { v ->
+                        viewModel.updateSelectedLiveOverlay { it.copy(opacity = v) }
+                    }
+                }
+            } else {
             // Mode & Border selector
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 LiveLayoutMode.entries.forEach { mode ->
@@ -725,6 +842,7 @@ private fun LivePhotoPane(
                 items(BuiltInFilmLook.entries) { look ->
                     StudioPill(look.label, state.liveLook == look) { viewModel.updateLiveLook(look) }
                 }
+            }
             }
         }
 

@@ -59,7 +59,8 @@ object MotionPhotoEngine {
         border: LiveBorderStyle,
         outW: Int,
         outH: Int,
-        lut: CubeLut3D?
+        lut: CubeLut3D?,
+        overlays: List<PhotoOverlayItem> = emptyList()
     ): Bitmap {
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
@@ -99,6 +100,9 @@ object MotionPhotoEngine {
             lut.applyInPlace(px)
             out.setPixels(px, 0, outW, 0, 0, outW, outH)
         }
+        if (overlays.isNotEmpty()) {
+            PhotoOverlayRenderer.drawOverlays(canvas, outW, outH, overlays)
+        }
         return out
     }
 
@@ -112,6 +116,7 @@ object MotionPhotoEngine {
         border: LiveBorderStyle,
         clipDurationMs: Long,
         lut: CubeLut3D?,
+        overlays: List<PhotoOverlayItem> = emptyList(),
         frameCount: Int = 12
     ): List<Bitmap> {
         val activeSlots = if (mode == LiveLayoutMode.SINGLE) listOfNotNull(slots.firstOrNull { it.uri != null }) else slots
@@ -134,7 +139,7 @@ object MotionPhotoEngine {
                     val tMs = (slot.startMs + f * stepMs).coerceIn(0L, slot.durationMs.coerceAtLeast(0L))
                     extractScaledFrame(r, tMs, maxOf(outW, outH))
                 }
-                frames.add(composeFrame(perSlot, mode, border, outW, outH, lut))
+                frames.add(composeFrame(perSlot, mode, border, outW, outH, lut, overlays))
                 perSlot.forEach { it?.recycle() }
             }
             return frames
@@ -155,6 +160,7 @@ object MotionPhotoEngine {
         clipDurationMs: Long,
         coverRatio: Float,
         lut: CubeLut3D?,
+        overlays: List<PhotoOverlayItem> = emptyList(),
         onProgress: (Float) -> Unit
     ): String {
         val activeSlots = if (mode == LiveLayoutMode.SINGLE) {
@@ -192,7 +198,7 @@ object MotionPhotoEngine {
                     val tMs = (slot.startMs + offsetMs).coerceIn(0L, slot.durationMs.coerceAtLeast(0L))
                     extractScaledFrame(r, tMs, maxOf(outW, outH))
                 }
-                val composed = composeFrame(perSlot, mode, border, outW, outH, lut)
+                val composed = composeFrame(perSlot, mode, border, outW, outH, lut, overlays)
                 perSlot.forEach { it?.recycle() }
 
                 if (frameIdx == coverIndex) {
