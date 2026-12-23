@@ -21,6 +21,7 @@ struct RAWStudioTabView: View {
     @State private var showSingleLivePhotoStudio: Bool = false
     @State private var showLivePhotoStudio: Bool = false
     @State private var showLUTManager: Bool = false
+    @State private var showShootingTips: Bool = false
     @State private var showFilesImporter: Bool = false
     @ObservedObject private var lutStore = LUTLibraryStore.shared
     @State private var isExtractingPhoto: Bool = false
@@ -162,6 +163,19 @@ struct RAWStudioTabView: View {
                 lutStore.reload()
             }) {
                 LUTLibraryManagerSheet(lutStore: lutStore)
+            }
+            .sheet(isPresented: $showShootingTips) {
+                SceneShootingTipsSheet(onDismiss: { showShootingTips = false })
+                    .preferredColorScheme(.dark)
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showShootingTips = true
+                    } label: {
+                        Label("参数速查", systemImage: "lightbulb.fill")
+                    }
+                }
             }
             .fileImporter(
                 isPresented: $showFilesImporter,

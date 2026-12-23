@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Sony Corporation Vendor ID: 0x054C (1356) covers α6400, A7M5, A7M4, A6700, etc. -->
+    <usb-device vendor-id="1356" />
+</resources>

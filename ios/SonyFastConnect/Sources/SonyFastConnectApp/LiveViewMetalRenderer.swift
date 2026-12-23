@@ -71,10 +71,118 @@ final class LiveViewController: ObservableObject {
     }
 }
 
+/// Built-in Sony film-inspired monitor looks (FL / FL2 / FL3 + 10 classic film presets for α6400 & A7M5).
+enum BuiltInMonitorLook: String, CaseIterable, Identifiable, Sendable {
+    case sonyFL = "FL 胶片"
+    case sonyFL2 = "FL2 暖胶片"
+    case sonyFL3 = "FL3 清透"
+    case portra400 = "Portra 400"
+    case cineStill800T = "CineStill 800T"
+    case fujiProvia = "Fuji Provia"
+    case kodakGold = "Kodak Gold"
+    case triX400 = "Tri-X 400"
+    case classicChrome = "Classic Chrome"
+    case agfaUltra100 = "Agfa Ultra 100"
+    case polaroid669 = "Polaroid 669"
+    case fujiAcros = "Fuji Acros"
+    case polaroidPX680 = "Polaroid PX680+"
+
+    var id: String { rawValue }
+
+    var a6400Preset: A6400FilmPreset? {
+        switch self {
+        case .portra400:     return .portra400
+        case .cineStill800T: return .cineStill800T
+        case .fujiProvia:    return .fujiProvia
+        case .kodakGold:     return .kodakGold
+        case .triX400:       return .triX400
+        case .classicChrome: return .classicChrome
+        case .agfaUltra100:  return .agfaUltra100
+        case .polaroid669:   return .polaroid669
+        case .fujiAcros:     return .fujiAcros
+        case .polaroidPX680: return .polaroidPX680
+        default:             return nil
+        }
+    }
+}
+
 /// Pre-converted Float16 3D LUT payload built off-main so uploading to Metal never stalls `@MainActor`.
 struct PreparedMetalLUT: Sendable {
     let dimension: Int
     let halfData: [UInt16]
+
+    /// Generates a 17x17x17 3D LUT for built-in Sony FL / FL2 / FL3 and 10 classic film looks in ~1ms
+    /// so they run in the exact same zero-extra-cost Metal 3D LUT shader pass as custom `.cube` files.
+    static func builtIn(_ look: BuiltInMonitorLook, dimension dim: Int = 17) -> PreparedMetalLUT {
+        if let preset = look.a6400Preset,
+           let prepared = prepare(from: preset.bakeParsedCubeLUT(dimension: dim)) {
+            return prepared
+        }
+        var halfData = [UInt16](repeating: 0, count: dim * dim * dim * 4)
+        let denom = Float(dim - 1)
+        var idx = 0
+        for bIdx in 0..<dim {
+            let b0 = Float(bIdx) / denom
+            for gIdx in 0..<dim {
+                let g0 = Float(gIdx) / denom
+                for rIdx in 0..<dim {
+                    let r0 = Float(rIdx) / denom
+                    let (r, g, b) = gradeBuiltIn(r: r0, g: g0, b: b0, look: look)
+                    halfData[idx] = floatToHalfBits(r)
+                    halfData[idx + 1] = floatToHalfBits(g)
+                    halfData[idx + 2] = floatToHalfBits(b)
+                    halfData[idx + 3] = floatToHalfBits(1.0)
+                    idx += 4
+                }
+            }
+        }
+        return PreparedMetalLUT(dimension: dim, halfData: halfData)
+    }
+
+    private static func gradeBuiltIn(r: Float, g: Float, b: Float, look: BuiltInMonitorLook) -> (Float, Float, Float) {
+        let clamp01: (Float) -> Float = { min(max($0, 0.0), 1.0) }
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        switch look {
+        case .sonyFL:
+            // Classic FL: crisp contrast, subtle warm highlights, cool slate shadows, muted saturation
+            var rr = luma + (r - luma) * 0.90
+            var gg = luma + (g - luma) * 0.90
+            var bb = luma + (b - luma) * 0.92
+            rr = (rr - 0.5) * 1.12 + 0.5 + 0.025 * luma - 0.015 * (1.0 - luma)
+            gg = (gg - 0.5) * 1.11 + 0.5 + 0.008 * luma
+            bb = (bb - 0.5) * 1.10 + 0.5 - 0.018 * luma + 0.028 * (1.0 - luma)
+            rr = rr * 0.94 + 0.03
+            gg = gg * 0.94 + 0.03
+            bb = bb * 0.95 + 0.03
+            return (clamp01(rr), clamp01(gg), clamp01(bb))
+        case .sonyFL2:
+            // FL2: nostalgic warm amber highlights, softer contrast, gentle faded blacks
+            var rr = luma + (r - luma) * 0.84
+            var gg = luma + (g - luma) * 0.85
+            var bb = luma + (b - luma) * 0.82
+            rr = (rr - 0.5) * 1.02 + 0.52 + 0.045 * luma
+            gg = (gg - 0.5) * 1.01 + 0.51 + 0.018 * luma
+            bb = (bb - 0.5) * 0.98 + 0.49 - 0.045 * luma + 0.020 * (1.0 - luma)
+            rr = rr * 0.91 + 0.045
+            gg = gg * 0.91 + 0.042
+            bb = bb * 0.90 + 0.040
+            return (clamp01(rr), clamp01(gg), clamp01(bb))
+        case .sonyFL3:
+            // FL3: crisp airy film, clean cyan-blue cast, punchy mid-contrast
+            var rr = luma + (r - luma) * 0.94
+            var gg = luma + (g - luma) * 0.96
+            var bb = luma + (b - luma) * 0.98
+            rr = (rr - 0.5) * 1.14 + 0.52 - 0.022 * (1.0 - luma)
+            gg = (gg - 0.5) * 1.14 + 0.53 + 0.012 * luma
+            bb = (bb - 0.5) * 1.12 + 0.54 + 0.035 * luma + 0.015 * (1.0 - luma)
+            rr = rr * 0.96 + 0.02
+            gg = gg * 0.96 + 0.02
+            bb = bb * 0.96 + 0.02
+            return (clamp01(rr), clamp01(gg), clamp01(bb))
+        default:
+            return (r, g, b)
+        }
+    }
 
     static func prepare(from lut: ParsedCubeLUT) -> PreparedMetalLUT? {
         let dim = lut.dimension

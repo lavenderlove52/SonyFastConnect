@@ -235,6 +235,8 @@ struct RAWColorEditorView: View {
     @State private var activePreset: RAWColorPreset = .original
     @State private var activeLUT: ParsedCubeLUT?
     @State private var activeLUTID: String?
+    @State private var exportWatermarkConfig: ExportWatermarkConfig = ExportWatermarkConfig.load()
+    @State private var showWatermarkSheet: Bool = false
     @State private var selectedCategory: EditorCategory = .light
     @State private var selectedParam: GradingParam = .exposure
     @State private var selectedHSLChannel: HSLColorChannel = .red
@@ -365,6 +367,14 @@ struct RAWColorEditorView: View {
             emojiPickerSheet
                 .presentationDetents([.medium, .large])
                 .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showWatermarkSheet) {
+            ExportWatermarkSettingsSheet(
+                config: $exportWatermarkConfig,
+                onDismiss: { showWatermarkSheet = false }
+            )
+            .presentationDetents([.medium])
+            .preferredColorScheme(.dark)
         }
     }
 
@@ -572,6 +582,16 @@ struct RAWColorEditorView: View {
             Spacer()
 
             Menu {
+                Button {
+                    showWatermarkSheet = true
+                } label: {
+                    Label(
+                        exportWatermarkConfig.isActive
+                            ? "导出边框/水印（\(exportWatermarkConfig.borderStyle.rawValue)）"
+                            : "导出边框与水印",
+                        systemImage: exportWatermarkConfig.isActive ? "photo.artframe" : "rectangle.dashed"
+                    )
+                }
                 Button {
                     showHistogram.toggle()
                     if showHistogram && rgbHistogram == nil {
@@ -1595,6 +1615,39 @@ struct RAWColorEditorView: View {
                 .padding(.horizontal, 16)
             }
 
+            // 10 Built-in Classic Film 3D LUTs (Portra 400, CineStill 800T, Classic Chrome, Acros, etc.)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(A6400FilmPreset.allCases) { film in
+                        let lutID = "builtin-film-\(film.rawValue)"
+                        let selected = activeLUTID == lutID
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            if selected {
+                                activeLUT = nil
+                                activeLUTID = nil
+                            } else {
+                                activeLUTID = lutID
+                                activeLUT = film.bakeParsedCubeLUT(dimension: 17)
+                                if adjustments.lutIntensity < 0.05 {
+                                    adjustments.lutIntensity = 0.85
+                                }
+                            }
+                        } label: {
+                            Text(film.displayName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .black : .white.opacity(0.88))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(selected ? AppleTheme.cameraGold : AppleTheme.studioChip)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+
             // 3D .cube LUT Bar
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
@@ -1792,12 +1845,28 @@ struct RAWColorEditorView: View {
         showToast("正在渲染全分辨率 Display P3 成片...")
 
         do {
-            let jpegData = try await engine.exportFullResolutionJPEG(
+            let rawJpegData = try await engine.exportFullResolutionJPEG(
                 adjustments: adjustments,
                 lut: activeLUT,
                 overlays: overlays,
                 quality: 0.95
             )
+            let wmCfg = exportWatermarkConfig
+            let camModel = metadata?.cameraModel ?? ""
+            let exifLine = metadata?.exifSummary ?? ""
+            let jpegData: Data
+            if wmCfg.isActive {
+                jpegData = await Task.detached(priority: .userInitiated) {
+                    ExportWatermarkRenderer.applyToJPEG(
+                        rawJpegData,
+                        config: wmCfg,
+                        cameraModel: camModel,
+                        exifSummary: exifLine
+                    )
+                }.value
+            } else {
+                jpegData = rawJpegData
+            }
             let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard auth == .authorized || auth == .limited else {
                 showToast("未获得「照片」写入权限，请在系统设置中开启")

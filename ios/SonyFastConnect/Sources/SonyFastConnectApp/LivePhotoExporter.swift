@@ -206,6 +206,8 @@ enum VideoColorLook: Equatable, Sendable {
     case none
     case slog3ToRec709
     case sonyFL
+    case sonyFL2
+    case sonyFL3
     case cinematic
     case japaneseFresh
     case customLUT(ParsedCubeLUT, intensity: Double)
@@ -215,6 +217,8 @@ enum VideoColorLook: Equatable, Sendable {
         case .none:                      return "原片"
         case .slog3ToRec709:             return "S-Log3 还原"
         case .sonyFL:                    return "FL 胶片"
+        case .sonyFL2:                   return "FL2 暖胶片"
+        case .sonyFL3:                   return "FL3 清透"
         case .cinematic:                 return "黑金电影"
         case .japaneseFresh:             return "日系清新"
         case .customLUT(let lut, _):     return "LUT: \(lut.name)"
@@ -732,6 +736,48 @@ actor LivePhotoExporter {
             wb.inputImage = img
             wb.neutral = CIVector(x: 6500, y: 0)
             wb.targetNeutral = CIVector(x: 6150, y: 3)
+            if let out = wb.outputImage { img = out }
+            return img
+
+        case .sonyFL2:
+            let exp = CIFilter.exposureAdjust()
+            exp.inputImage = img
+            exp.ev = 0.14
+            if let out = exp.outputImage { img = out }
+            let cc = CIFilter.colorControls()
+            cc.inputImage = img
+            cc.contrast = 1.02
+            cc.saturation = 0.86
+            if let out = cc.outputImage { img = out }
+            let wb = CIFilter.temperatureAndTint()
+            wb.inputImage = img
+            wb.neutral = CIVector(x: 6500, y: 0)
+            wb.targetNeutral = CIVector(x: 5850, y: 5)
+            if let out = wb.outputImage { img = out }
+            let curve = CIFilter.toneCurve()
+            curve.inputImage = img
+            curve.point0 = CGPoint(x: 0.0, y: 0.04)
+            curve.point1 = CGPoint(x: 0.25, y: 0.26)
+            curve.point2 = CGPoint(x: 0.5, y: 0.51)
+            curve.point3 = CGPoint(x: 0.75, y: 0.76)
+            curve.point4 = CGPoint(x: 1.0, y: 0.96)
+            if let out = curve.outputImage { img = out }
+            return img
+
+        case .sonyFL3:
+            let exp = CIFilter.exposureAdjust()
+            exp.inputImage = img
+            exp.ev = 0.18
+            if let out = exp.outputImage { img = out }
+            let cc = CIFilter.colorControls()
+            cc.inputImage = img
+            cc.contrast = 1.15
+            cc.saturation = 0.95
+            if let out = cc.outputImage { img = out }
+            let wb = CIFilter.temperatureAndTint()
+            wb.inputImage = img
+            wb.neutral = CIVector(x: 6500, y: 0)
+            wb.targetNeutral = CIVector(x: 6950, y: -5)
             if let out = wb.outputImage { img = out }
             return img
 

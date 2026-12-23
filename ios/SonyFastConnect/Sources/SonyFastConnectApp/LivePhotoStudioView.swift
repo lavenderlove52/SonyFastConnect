@@ -537,6 +537,8 @@ struct LivePhotoStudioView: View {
                         lookChip(title: "原片", look: .none)
                         lookChip(title: "S-Log3 还原", look: .slog3ToRec709)
                         lookChip(title: "FL 胶片", look: .sonyFL)
+                        lookChip(title: "FL2 暖胶片", look: .sonyFL2)
+                        lookChip(title: "FL3 清透", look: .sonyFL3)
                         lookChip(title: "黑金电影", look: .cinematic)
                         lookChip(title: "日系清新", look: .japaneseFresh)
                     }

@@ -187,6 +187,8 @@ struct ParsedCubeLUT: Sendable, Equatable {
 enum RAWColorPreset: String, CaseIterable, Identifiable {
     case original = "原片"
     case sonyFL = "FL 胶片"
+    case sonyFL2 = "FL2 暖胶片"
+    case sonyFL3 = "FL3 清透"
     case sonyIN = "IN 氛围"
     case sonyVV = "VV 鲜明"
     case sonyPT = "PT 人像"
@@ -205,6 +207,20 @@ enum RAWColorPreset: String, CaseIterable, Identifiable {
                 exposure: 0.15, contrast: 1.12, highlights: -0.30, shadows: 0.18,
                 temperature: 12, tint: -4, vibrance: 0.15, saturation: 0.92,
                 vignette: 0.25, fade: 0.08, sharpness: 0.25
+            )
+        case .sonyFL2:
+            // Sony FL2: nostalgic warm highlights, softer contrast, gentle lifted shadows & muted greens
+            return RAWGradingAdjustments(
+                exposure: 0.20, contrast: 1.02, highlights: -0.35, shadows: 0.28,
+                temperature: 22, tint: 4, vibrance: 0.08, saturation: 0.86,
+                vignette: 0.18, fade: 0.14, sharpness: 0.18
+            )
+        case .sonyFL3:
+            // Sony FL3: crisp airy film, clean cyan-blue tint, punchy mid-contrast & open highlights
+            return RAWGradingAdjustments(
+                exposure: 0.24, contrast: 1.15, highlights: -0.22, shadows: 0.22,
+                temperature: -12, tint: -6, vibrance: 0.20, saturation: 0.95,
+                vignette: 0.12, fade: 0.05, sharpness: 0.28
             )
         case .sonyIN:
             return RAWGradingAdjustments(

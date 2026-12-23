@@ -74,7 +74,9 @@ struct RemoteControlView: View {
     @State private var showFocusPeaking: Bool = false
     @State private var showZebra: Bool = false
     @State private var activeLUTItem: StoredLUTItem?
+    @State private var activeBuiltInLook: BuiltInMonitorLook?
     @State private var lutLoadToken: UUID = UUID()
+    @State private var showShootingTips: Bool = false
     @ObservedObject private var lutStore = LUTLibraryStore.shared
     @State private var showMFBar: Bool = false
     @State private var mfBarCollapsed: Bool = false
@@ -136,7 +138,7 @@ struct RemoteControlView: View {
     @State private var intervalToken: UUID = UUID()
 
     private let exposedPropCodes: [SonyPropertyCode] = [
-        .focusMode, .focusArea, .driveMode, .shutterSpeed, .fNumber, .iso, .exposureBias, .whiteBalance, .creativeLook
+        .focusMode, .focusArea, .driveMode, .shutterSpeed, .fNumber, .iso, .exposureBias, .whiteBalance, .creativeLook, .pictureProfile
     ]
 
     private var isDMFMode: Bool {
@@ -245,6 +247,10 @@ struct RemoteControlView: View {
                 idleSleepTask?.cancel()
                 idleSleepTask = nil
             }
+        }
+        .sheet(isPresented: $showShootingTips) {
+            SceneShootingTipsSheet(onDismiss: { showShootingTips = false })
+                .preferredColorScheme(.dark)
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
@@ -872,12 +878,35 @@ struct RemoteControlView: View {
                                 Button {
                                     lutLoadToken = UUID()
                                     activeLUTItem = nil
+                                    activeBuiltInLook = nil
                                     liveViewController.renderer.applyPreparedLUT(nil)
                                 } label: {
-                                    if activeLUTItem == nil {
+                                    if activeLUTItem == nil && activeBuiltInLook == nil {
                                         Label("原片（无 LUT）", systemImage: "checkmark")
                                     } else {
                                         Text("原片（无 LUT）")
+                                    }
+                                }
+                                Divider()
+                                ForEach(BuiltInMonitorLook.allCases) { look in
+                                    Button {
+                                        let token = UUID()
+                                        lutLoadToken = token
+                                        Task.detached(priority: .userInitiated) {
+                                            let prepared = PreparedMetalLUT.builtIn(look)
+                                            await MainActor.run {
+                                                guard self.lutLoadToken == token else { return }
+                                                self.activeLUTItem = nil
+                                                self.activeBuiltInLook = look
+                                                self.liveViewController.renderer.applyPreparedLUT(prepared)
+                                            }
+                                        }
+                                    } label: {
+                                        if activeBuiltInLook == look {
+                                            Label(look.rawValue, systemImage: "checkmark")
+                                        } else {
+                                            Text(look.rawValue)
+                                        }
                                     }
                                 }
                                 if !lutStore.savedLUTs.isEmpty {
@@ -892,6 +921,7 @@ struct RemoteControlView: View {
                                                     let prepared = PreparedMetalLUT.prepare(from: parsed)
                                                     await MainActor.run {
                                                         guard self.lutLoadToken == token else { return }
+                                                        self.activeBuiltInLook = nil
                                                         self.activeLUTItem = item
                                                         self.liveViewController.renderer.applyPreparedLUT(prepared)
                                                     }
@@ -912,7 +942,8 @@ struct RemoteControlView: View {
                                     }
                                 }
                             } label: {
-                                Label(activeLUTItem == nil ? "实时监看 LUT" : "LUT：\(activeLUTItem!.name)", systemImage: "cube")
+                                let activeLabel = activeBuiltInLook?.rawValue ?? activeLUTItem?.name
+                                Label(activeLabel == nil ? "实时监看 LUT / FL" : "监看：\(activeLabel!)", systemImage: "cube")
                             }
                             Button {
                                 withAnimation(.easeInOut(duration: 0.18)) {
@@ -929,6 +960,12 @@ struct RemoteControlView: View {
                             } label: {
                                 let currentlyVisible = showMFBar || (isCameraInMF && !mfBarCollapsed)
                                 Label(currentlyVisible ? "隐藏手动调焦条" : "显示手动调焦条 (MF)", systemImage: "scope")
+                            }
+                            Divider()
+                            Button {
+                                showShootingTips = true
+                            } label: {
+                                Label("场景镜头与参数速查", systemImage: "lightbulb.fill")
                             }
                             Divider()
                             Button {
@@ -953,7 +990,7 @@ struct RemoteControlView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Text("辅助")
-                                if showFocusPeaking || showZebra || activeLUTItem != nil || showMFBar || thermalSaverMode {
+                                if showFocusPeaking || showZebra || activeLUTItem != nil || activeBuiltInLook != nil || showMFBar || thermalSaverMode {
                                     Circle()
                                         .fill(thermalSaverMode ? Color.green : AppleTheme.cameraGold)
                                         .frame(width: 5, height: 5)
@@ -2569,6 +2606,7 @@ struct RemoteControlView: View {
         case .whiteBalance:        return "白平衡"
         case .creativeLook:        return "滤镜"
         case .legacyCreativeStyle: return "滤镜"
+        case .pictureProfile:      return "PP"
         case .pictureEffect:       return "效果"
         case .recordingState:      return "录像"
         case .liveViewURL:         return "取景"

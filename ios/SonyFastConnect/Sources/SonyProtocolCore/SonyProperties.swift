@@ -14,6 +14,7 @@ public enum SonyPropertyCode: UInt16, CaseIterable, Sendable {
     case batteryLevel     = 0xD218
     case creativeLook     = 0xD0FA
     case legacyCreativeStyle = 0xD21B
+    case pictureProfile   = 0xD24A
     case pictureEffect    = 0xD21C
     case recordingState   = 0xD21D
     case liveViewURL      = 0xD278
@@ -32,6 +33,7 @@ public enum SonyPropertyCode: UInt16, CaseIterable, Sendable {
         case .batteryLevel:    return "Battery"
         case .creativeLook:        return "Look / Filter"
         case .legacyCreativeStyle: return "Creative Style"
+        case .pictureProfile:      return "PP"
         case .pictureEffect:       return "Effect"
         case .recordingState:  return "Recording"
         case .liveViewURL:     return "LiveView URL"
@@ -212,6 +214,12 @@ public struct SonyDeviceProperty: Sendable, Equatable, Identifiable {
             default:
                 return String(format: "Look 0x%04X", raw)
             }
+
+        case SonyPropertyCode.pictureProfile.rawValue:
+            let raw = UInt16(truncatingIfNeeded: value)
+            if raw == 0 { return "关闭" }
+            if raw <= 16 { return "PP\(raw)" }
+            return String(format: "PP 0x%X", raw)
 
         default:
             return "\(value)"
