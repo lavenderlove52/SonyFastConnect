@@ -308,6 +308,7 @@ private fun ColorDarkroomPane(
                         onClick = { showWatermarkDialog = true }
                     )
                     StudioPill(label = "换图", active = false, onClick = onPickPhoto)
+                    StudioPill(label = "放弃", active = false, onClick = { viewModel.discardEditDraft() })
                 }
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -591,13 +592,18 @@ private fun LivePhotoPane(
                         .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
                         .padding(horizontal = 9.dp, vertical = 4.dp)
                 )
-                StudioPill(
-                    label = if (state.isLivePlaying) "暂停看封面" else "播放实况",
-                    active = state.isLivePlaying,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
-                ) { viewModel.toggleLivePlay() }
+                ) {
+                    StudioPill(
+                        label = if (state.isLivePlaying) "暂停看封面" else "播放实况",
+                        active = state.isLivePlaying
+                    ) { viewModel.toggleLivePlay() }
+                    StudioPill(label = "放弃", active = false) { viewModel.discardLiveDraft() }
+                }
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(18.dp)) {
                     Text("Live 实况图工作室（单图 & 三合一）", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -791,14 +797,15 @@ private fun CollagePane(
                         .fillMaxSize()
                         .graphicsLayer(scaleX = zoom, scaleY = zoom, translationX = panX, translationY = panY)
                 )
-                StudioPill(
-                    label = "重选照片 (${state.collageUris.size})",
-                    active = false,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(8.dp),
-                    onClick = onPickPhotos
-                )
+                        .padding(8.dp)
+                ) {
+                    StudioPill(label = "重选 (${state.collageUris.size})", active = false, onClick = onPickPhotos)
+                    StudioPill(label = "放弃", active = false) { viewModel.discardCollageDraft() }
+                }
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("多图电影长图 & 网格拼图", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -892,14 +899,15 @@ private fun VideoToGifPane(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
-                StudioPill(
-                    label = "换视频",
-                    active = false,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(8.dp),
-                    onClick = onPickVideo
-                )
+                        .padding(8.dp)
+                ) {
+                    StudioPill(label = "换视频", active = false, onClick = onPickVideo)
+                    StudioPill(label = "放弃", active = false) { viewModel.discardGifDraft() }
+                }
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("视频转 GIF 动图 & 高清抽帧", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)

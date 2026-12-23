@@ -173,6 +173,28 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         scheduleDarkroomRender(immediate = true)
     }
 
+    fun discardEditDraft() {
+        previewRenderJob?.cancel()
+        previewRenderJob = null
+        activeEditLut = null
+        _uiState.update {
+            it.copy(
+                editUri = null,
+                editOriginalPreview = null,
+                editGradedPreview = null,
+                showOriginalCompare = false,
+                adjustments = ColorAdjustments(),
+                selectedLookLabel = BuiltInFilmLook.NONE.label,
+                overlays = emptyList(),
+                selectedOverlayId = null,
+                editZoom = 1f,
+                editPanX = 0f,
+                editPanY = 0f,
+                statusMessage = "已放弃当前调色草稿"
+            )
+        }
+    }
+
     fun toggleCompareOriginal() {
         _uiState.update { it.copy(showOriginalCompare = !it.showOriginalCompare) }
     }
@@ -385,6 +407,27 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         scheduleLivePreview()
     }
 
+    fun discardLiveDraft() {
+        livePreviewJob?.cancel()
+        livePreviewJob = null
+        _uiState.update {
+            it.copy(
+                liveSlots = listOf(
+                    LiveVideoSlot(0, "上格视频"),
+                    LiveVideoSlot(1, "中格视频"),
+                    LiveVideoSlot(2, "下格视频")
+                ),
+                liveActiveSlotIndex = 0,
+                liveClipDurationMs = 3000L,
+                liveCoverRatio = 0.5f,
+                liveLook = BuiltInFilmLook.NONE,
+                livePreviewFrames = emptyList(),
+                isLivePlaying = true,
+                statusMessage = "已放弃当前实况草稿"
+            )
+        }
+    }
+
     fun updateLiveSlotStartMs(slotIndex: Int, ms: Long) {
         _uiState.update { st ->
             val updated = st.liveSlots.mapIndexed { idx, slot ->
@@ -506,6 +549,20 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
         renderCollagePreview()
     }
 
+    fun discardCollageDraft() {
+        collageRenderJob?.cancel()
+        collageRenderJob = null
+        collageSourceBitmaps = emptyList()
+        _uiState.update {
+            it.copy(
+                collageUris = emptyList(),
+                collageConfig = CollageConfig(),
+                collagePreview = null,
+                statusMessage = "已放弃当前拼图草稿"
+            )
+        }
+    }
+
     private fun renderCollagePreview() {
         val sources = collageSourceBitmaps
         if (sources.isEmpty()) return
@@ -597,6 +654,22 @@ class CreativeStudioViewModel(application: Application) : AndroidViewModel(appli
     fun updateGifLook(look: BuiltInFilmLook) {
         _uiState.update { it.copy(gifLook = look) }
         refreshVideoPreview(_uiState.value.videoStartMs, look)
+    }
+
+    fun discardGifDraft() {
+        videoPreviewJob?.cancel()
+        videoPreviewJob = null
+        _uiState.update {
+            it.copy(
+                videoUri = null,
+                videoDurationMs = 0L,
+                videoStartMs = 0L,
+                videoClipDurationMs = 2500L,
+                gifLook = BuiltInFilmLook.NONE,
+                videoPreviewFrame = null,
+                statusMessage = "已放弃当前动图草稿"
+            )
+        }
     }
 
     private fun refreshVideoPreview(timeMs: Long, look: BuiltInFilmLook) {
