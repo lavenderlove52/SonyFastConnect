@@ -95,6 +95,9 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
                 throw UsbPtpException("Sony SDIOConnect(3) failed: 0x${connect3.code.toString(16)}", connect3.code)
             }
 
+            // Give α6400 / BIONZ X time to finish entering PC Remote LiveView state after SDIOConnect(3)
+            delay(350)
+
             deviceSummary = summary
             isConnected = true
             summary

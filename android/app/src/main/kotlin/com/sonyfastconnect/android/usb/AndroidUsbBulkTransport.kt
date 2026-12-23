@@ -49,6 +49,22 @@ class AndroidUsbBulkTransport private constructor(
         return read
     }
 
+    override fun recoverPipe() {
+        // Standard USB CLEAR_FEATURE(ENDPOINT_HALT) on Bulk-Out & Bulk-In
+        runCatching {
+            connection.controlTransfer(0x02, 0x01, 0, endpointOut.address, null, 0, 500)
+        }
+        runCatching {
+            connection.controlTransfer(0x02, 0x01, 0, endpointIn.address, null, 0, 500)
+        }
+        // Drain any stale Bulk-In bytes left from an aborted container
+        val drain = ByteArray(16 * 1024)
+        for (i in 0 until 4) {
+            val n = runCatching { connection.bulkTransfer(endpointIn, drain, drain.size, 80) }.getOrDefault(-1)
+            if (n <= 0) break
+        }
+    }
+
     override fun close() {
         runCatching { connection.releaseInterface(usbInterface) }
         runCatching { connection.close() }

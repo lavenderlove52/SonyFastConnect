@@ -18,6 +18,9 @@ interface UsbBulkTransport {
     /** Reads up to [buffer.size] bytes from the Bulk-In endpoint; returns actual byte count read (0 for ZLP). */
     fun bulkRead(buffer: ByteArray, timeoutMs: Int = 5000): Int
 
+    /** Clears endpoint halt/stall and drains any stale Bulk-In bytes after a failed transaction. */
+    fun recoverPipe() {}
+
     fun close()
 }
 
@@ -44,55 +47,66 @@ class UsbPtpChannel(private val transport: UsbBulkTransport) {
         timeoutMs: Int = 5000
     ): UsbPtpResponse {
         val txId = nextTransactionId++
-        val cmdPacket = encodeContainer(
-            type = PtpContainerType.COMMAND,
-            code = opCode,
-            transactionId = txId,
-            parameters = parameters
-        )
-        transport.bulkWrite(cmdPacket, timeoutMs)
-
-        if (dataOut != null) {
-            val dataPacket = encodeDataContainer(
+        try {
+            val cmdPacket = encodeContainer(
+                type = PtpContainerType.COMMAND,
                 code = opCode,
                 transactionId = txId,
-                payload = dataOut
+                parameters = parameters
             )
-            transport.bulkWrite(dataPacket, timeoutMs)
-            // USB Bulk-Out ZLP rule when total transfer is an exact multiple of maxPacketSizeOut
-            if (transport.maxPacketSizeOut > 0 && dataPacket.size % transport.maxPacketSizeOut == 0) {
-                transport.bulkWrite(ByteArray(0), timeoutMs)
-            }
-        }
+            transport.bulkWrite(cmdPacket, timeoutMs)
 
-        // Read Data (optional) followed by Response container
-        var receivedData = ByteArray(0)
-        while (true) {
-            val container = readContainer(timeoutMs)
-            if (container.transactionId != txId && container.transactionId != 0) {
-                throw UsbPtpException(
-                    "USB-PTP transaction mismatch: expected $txId, got ${container.transactionId} (op=0x${opCode.toString(16)})"
+            if (dataOut != null) {
+                val dataPacket = encodeDataContainer(
+                    code = opCode,
+                    transactionId = txId,
+                    payload = dataOut
                 )
+                transport.bulkWrite(dataPacket, timeoutMs)
+                // USB Bulk-Out ZLP rule when total transfer is an exact multiple of maxPacketSizeOut
+                if (transport.maxPacketSizeOut > 0 && dataPacket.size % transport.maxPacketSizeOut == 0) {
+                    transport.bulkWrite(ByteArray(0), timeoutMs)
+                }
             }
-            when (container.type) {
-                PtpContainerType.DATA -> {
-                    receivedData = container.payload
-                }
-                PtpContainerType.RESPONSE -> {
-                    val respParams = decodeIntParams(container.payload)
-                    return UsbPtpResponse(
-                        code = container.code,
-                        transactionId = container.transactionId,
-                        parameters = respParams,
-                        data = receivedData
-                    )
-                }
-                else -> {
+
+            // Read Data (optional) followed by Response container
+            var receivedData = ByteArray(0)
+            while (true) {
+                val container = readContainer(timeoutMs)
+                if (container.transactionId != txId && container.transactionId != 0) {
                     throw UsbPtpException(
-                        "Unexpected USB-PTP container type 0x${container.type.toString(16)} for op 0x${opCode.toString(16)}"
+                        "USB-PTP transaction mismatch: expected $txId, got ${container.transactionId} (op=0x${opCode.toString(16)})"
                     )
                 }
+                when (container.type) {
+                    PtpContainerType.DATA -> {
+                        receivedData = container.payload
+                    }
+                    PtpContainerType.RESPONSE -> {
+                        val respParams = decodeIntParams(container.payload)
+                        return UsbPtpResponse(
+                            code = container.code,
+                            transactionId = container.transactionId,
+                            parameters = respParams,
+                            data = receivedData
+                        )
+                    }
+                    else -> {
+                        throw UsbPtpException(
+                            "Unexpected USB-PTP container type 0x${container.type.toString(16)} for op 0x${opCode.toString(16)}"
+                        )
+                    }
+                }
             }
+        } catch (e: Throwable) {
+            leftover = ByteArray(0)
+            leftoverOffset = 0
+            runCatching { transport.recoverPipe() }
+            if (e is UsbPtpException) {
+                if (e.message?.contains("op=0x") == true) throw e
+                throw UsbPtpException("${e.message} (op=0x${opCode.toString(16)})", e.responseCode, e)
+            }
+            throw e
         }
     }
 

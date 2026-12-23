@@ -270,7 +270,6 @@ class MonitorViewModel : ViewModel() {
                         statusText = "已连接 ${summary.model}（USB 有线）"
                     )
                 }
-                refreshProperties()
                 startLiveViewLoop()
                 startPropertyPollLoop()
             } catch (e: Throwable) {
