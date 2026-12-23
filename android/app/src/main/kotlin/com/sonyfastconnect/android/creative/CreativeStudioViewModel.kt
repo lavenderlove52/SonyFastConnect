@@ -79,6 +79,10 @@ data class CreativeUiState(
 )
 
 class CreativeStudioViewModel(application: Application) : AndroidViewModel(application) {
+    init {
+        PhotoOverlayRenderer.init(application)
+    }
+
     private val _uiState = MutableStateFlow(
         CreativeUiState(watermarkConfig = ExportWatermarkConfig.load(application))
     )

@@ -1,5 +1,7 @@
 package com.sonyfastconnect.android.creative
 
+import android.content.Context
+import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -7,49 +9,53 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 12 curated editorial & artistic typography styles combining Android system font families
- * with real typographic effects (letter-spacing, hollow stroke, neon glow, 3D offset, seal stamp).
+ * 14 pure, clean typography faces (11 bundled real TTF fonts + 3 clean system faces).
+ * Pure lettering only — no gaudy ad/neon/3D effects.
  */
-enum class PhotoTextFontStyle(val label: String) {
-    SANS_BOLD("黑体现代"),
-    SERIF("衬线优雅"),
-    MAGAZINE_WIDE("杂志宽距"),
-    CINEMA_SUB("电影字幕"),
-    POSTER_HEAVY("粗体海报"),
-    HOLLOW_STROKE("空心描边"),
-    NEON_GLOW("霓虹发光"),
-    FILM_DATE("胶片日期"),
-    SCRIPT_ART("手写艺术"),
-    VINTAGE_STAMP("复古印章"),
-    THIN_LUXURY("极细轻奢"),
-    SHADOW_3D("立体浮雕");
+enum class PhotoTextFontStyle(
+    val label: String,
+    val assetPath: String? = null
+) {
+    // 7 distinct bundled Chinese pure typefaces (SIL OFL)
+    ZCOOL_XIAOWEI("小薇宋体", "fonts/zcool_xiaowei.ttf"),
+    MA_SHAN_ZHENG("马善政楷书", "fonts/ma_shan_zheng.ttf"),
+    ZHI_MANG_XING("志莽行书", "fonts/zhi_mang_xing.ttf"),
+    LONG_CANG("龙藏手写", "fonts/long_cang.ttf"),
+    LIU_JIAN_MAO_CAO("流江草书", "fonts/liu_jian_mao_cao.ttf"),
+    ZCOOL_HUANGYOU("庆科黄油", "fonts/zcool_huangyou.ttf"),
+    ZCOOL_KUAILE("站酷快乐", "fonts/zcool_kuaile.ttf"),
 
-    fun typeface(): Typeface = when (this) {
-        SANS_BOLD -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        SERIF -> Typeface.create(Typeface.SERIF, Typeface.NORMAL)
-        MAGAZINE_WIDE -> Typeface.create("sans-serif-light", Typeface.NORMAL)
-        CINEMA_SUB -> Typeface.create("sans-serif-condensed", Typeface.BOLD)
-        POSTER_HEAVY -> Typeface.create("sans-serif-black", Typeface.BOLD)
-        HOLLOW_STROKE -> Typeface.create("sans-serif-black", Typeface.BOLD)
-        NEON_GLOW -> Typeface.create("sans-serif-medium", Typeface.BOLD)
-        FILM_DATE -> Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        SCRIPT_ART -> Typeface.create("cursive", Typeface.BOLD)
-        VINTAGE_STAMP -> Typeface.create(Typeface.SERIF, Typeface.BOLD)
-        THIN_LUXURY -> Typeface.create("sans-serif-thin", Typeface.NORMAL)
-        SHADOW_3D -> Typeface.create("sans-serif-black", Typeface.BOLD)
-    }
+    // 3 clean system pure faces
+    THIN_SANS("极细黑体", null),
+    SANS_BOLD("现代黑体", null),
+    CLASSIC_SERIF("经典宋体", null),
+
+    // 4 distinct bundled English / editorial pure typefaces (SIL OFL)
+    CORMORANT("杂志衬线", "fonts/cormorant_garamond.ttf"),
+    CINZEL("电影大写", "fonts/cinzel.ttf"),
+    DANCING_SCRIPT("英文花体", "fonts/dancing_script.ttf"),
+    SPACE_MONO("打字机", "fonts/space_mono.ttf");
 
     fun letterSpacing(): Float = when (this) {
-        MAGAZINE_WIDE -> 0.28f
-        THIN_LUXURY -> 0.22f
-        FILM_DATE -> 0.14f
-        CINEMA_SUB -> 0.06f
-        VINTAGE_STAMP -> 0.10f
+        THIN_SANS -> 0.16f
+        CINZEL -> 0.12f
+        SPACE_MONO -> 0.06f
+        ZCOOL_XIAOWEI, CLASSIC_SERIF, CORMORANT -> 0.04f
         else -> 0.02f
+    }
+
+    fun fallbackTypeface(): Typeface = when (this) {
+        THIN_SANS -> Typeface.create("sans-serif-thin", Typeface.NORMAL)
+        SANS_BOLD -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        CLASSIC_SERIF, ZCOOL_XIAOWEI, CORMORANT, CINZEL -> Typeface.create(Typeface.SERIF, Typeface.NORMAL)
+        SPACE_MONO -> Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+        DANCING_SCRIPT, LONG_CANG, ZHI_MANG_XING, LIU_JIAN_MAO_CAO -> Typeface.create("cursive", Typeface.NORMAL)
+        else -> Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
     }
 }
 
@@ -77,7 +83,7 @@ data class PhotoOverlayItem(
     val normY: Float = 0.5f,          // 0..1 relative to photo height
     val scale: Float = 1.0f,          // 0.4..3.0
     val rotationDeg: Float = 0f,      // -180..180
-    val fontStyle: PhotoTextFontStyle = PhotoTextFontStyle.SANS_BOLD,
+    val fontStyle: PhotoTextFontStyle = PhotoTextFontStyle.ZCOOL_XIAOWEI,
     val direction: PhotoTextDirection = PhotoTextDirection.HORIZONTAL,
     val swatch: PhotoTextSwatch = PhotoTextSwatch.WHITE,
     val hasBackground: Boolean = false,
@@ -90,47 +96,55 @@ object PhotoOverlayRenderer {
         "🔥", "🤍", "❤️", "📍", "✈️", "🎬", "🌙", "🌊"
     )
 
-    /** Draws all text & emoji overlays onto [canvas] in exact normalized coordinates (preview == HD export). */
+    @Volatile
+    private var appAssets: AssetManager? = null
+    private val typefaceCache = ConcurrentHashMap<PhotoTextFontStyle, Typeface>()
+
+    /** Call once with Application context so bundled TTF fonts under assets/fonts/ load cleanly. */
+    fun init(context: Context) {
+        appAssets = context.applicationContext.assets
+    }
+
+    private fun resolveTypeface(style: PhotoTextFontStyle): Typeface {
+        return typefaceCache.getOrPut(style) {
+            val path = style.assetPath
+            val assets = appAssets
+            if (path != null && assets != null) {
+                runCatching { Typeface.createFromAsset(assets, path) }
+                    .getOrElse { style.fallbackTypeface() }
+            } else {
+                style.fallbackTypeface()
+            }
+        }
+    }
+
+    /** Draws all pure text & emoji overlays onto [canvas] in exact normalized coordinates (preview == HD export). */
     fun drawOverlays(canvas: Canvas, width: Int, height: Int, overlays: List<PhotoOverlayItem>) {
         if (overlays.isEmpty()) return
         val shortSide = max(min(width, height), 1).toFloat()
 
         for (item in overlays) {
             if (item.content.isBlank()) continue
-            val baseRatio = if (item.isEmoji) 0.13f else 0.064f
+            val baseRatio = if (item.isEmoji) 0.13f else 0.068f
             val fontSize = (shortSide * baseRatio * item.scale).coerceIn(14f, shortSide * 0.45f)
             val alpha = (item.opacity.coerceIn(0.2f, 1f) * 255f).toInt()
             val style = item.fontStyle
 
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize = fontSize
-                typeface = style.typeface()
+                typeface = if (item.isEmoji) Typeface.DEFAULT else resolveTypeface(style)
                 letterSpacing = if (item.isEmoji) 0f else style.letterSpacing()
                 color = item.swatch.argb
                 this.alpha = alpha
                 textAlign = Paint.Align.CENTER
-                if (!item.isEmoji) {
-                    when (style) {
-                        PhotoTextFontStyle.NEON_GLOW -> {
-                            setShadowLayer(fontSize * 0.35f, 0f, 0f, item.swatch.argb)
-                        }
-                        PhotoTextFontStyle.FILM_DATE -> {
-                            setShadowLayer(fontSize * 0.25f, 0f, 0f, Color.rgb(255, 110, 20))
-                        }
-                        PhotoTextFontStyle.HOLLOW_STROKE -> {
-                            this.style = Paint.Style.STROKE
-                            strokeWidth = max(2f, fontSize * 0.055f)
-                            strokeJoin = Paint.Join.ROUND
-                        }
-                        else -> if (!item.hasBackground && style != PhotoTextFontStyle.VINTAGE_STAMP) {
-                            setShadowLayer(
-                                fontSize * 0.12f,
-                                0f,
-                                fontSize * 0.05f,
-                                Color.argb((alpha * 0.65f).toInt(), 0, 0, 0)
-                            )
-                        }
-                    }
+                // Pure typography: only a very subtle soft legibility shadow when there is no background pill
+                if (!item.isEmoji && !item.hasBackground) {
+                    setShadowLayer(
+                        fontSize * 0.06f,
+                        0f,
+                        fontSize * 0.025f,
+                        Color.argb((alpha * 0.35f).toInt(), 0, 0, 0)
+                    )
                 }
             }
 
@@ -158,8 +172,7 @@ object PhotoOverlayRenderer {
                 if (w > maxLineW) maxLineW = w
             }
 
-            // Optional frosted background pill OR vintage seal stamp frame
-            if (!item.isEmoji && (item.hasBackground || style == PhotoTextFontStyle.VINTAGE_STAMP)) {
+            if (!item.isEmoji && item.hasBackground) {
                 val padX = fontSize * 0.42f
                 val padY = fontSize * 0.24f
                 val bgRect = RectF(
@@ -168,69 +181,14 @@ object PhotoOverlayRenderer {
                     maxLineW / 2f + padX,
                     totalHeight / 2f + padY
                 )
-                if (style == PhotoTextFontStyle.VINTAGE_STAMP) {
-                    val sealPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = item.swatch.argb
-                        this.alpha = alpha
-                        this.style = Paint.Style.STROKE
-                        strokeWidth = max(2.5f, fontSize * 0.065f)
-                    }
-                    canvas.drawRoundRect(bgRect, fontSize * 0.12f, fontSize * 0.12f, sealPaint)
-                    val innerRect = RectF(
-                        bgRect.left + fontSize * 0.10f,
-                        bgRect.top + fontSize * 0.10f,
-                        bgRect.right - fontSize * 0.10f,
-                        bgRect.bottom - fontSize * 0.10f
-                    )
-                    sealPaint.strokeWidth = max(1.2f, fontSize * 0.028f)
-                    canvas.drawRoundRect(innerRect, fontSize * 0.08f, fontSize * 0.08f, sealPaint)
-                } else {
-                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = if (item.swatch == PhotoTextSwatch.BLACK) Color.argb((alpha * 0.85f).toInt(), 255, 255, 255)
-                        else Color.argb((alpha * 0.65f).toInt(), 12, 12, 16)
-                    }
-                    canvas.drawRoundRect(bgRect, fontSize * 0.22f, fontSize * 0.22f, bgPaint)
+                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = if (item.swatch == PhotoTextSwatch.BLACK) Color.argb((alpha * 0.85f).toInt(), 255, 255, 255)
+                    else Color.argb((alpha * 0.62f).toInt(), 12, 12, 16)
                 }
+                canvas.drawRoundRect(bgRect, fontSize * 0.22f, fontSize * 0.22f, bgPaint)
             }
 
             val startY = -totalHeight / 2f - fm.ascent
-
-            // Extra artistic under-pass for Cinema Subtitle outline, 3D Shadow, or Neon Glow
-            if (!item.isEmoji) {
-                when (style) {
-                    PhotoTextFontStyle.CINEMA_SUB -> {
-                        val strokePaint = Paint(paint).apply {
-                            this.style = Paint.Style.STROKE
-                            strokeWidth = max(3f, fontSize * 0.09f)
-                            strokeJoin = Paint.Join.ROUND
-                            color = Color.argb((alpha * 0.88f).toInt(), 10, 10, 12)
-                            clearShadowLayer()
-                        }
-                        for (i in lines.indices) {
-                            canvas.drawText(lines[i], 0f, startY + i * lineHeight, strokePaint)
-                        }
-                    }
-                    PhotoTextFontStyle.SHADOW_3D -> {
-                        val depthPaint = Paint(paint).apply {
-                            color = Color.argb((alpha * 0.85f).toInt(), 18, 18, 22)
-                            clearShadowLayer()
-                        }
-                        val off = max(3f, fontSize * 0.08f)
-                        for (i in lines.indices) {
-                            canvas.drawText(lines[i], off, startY + i * lineHeight + off, depthPaint)
-                        }
-                    }
-                    PhotoTextFontStyle.NEON_GLOW -> {
-                        // Draw once with glow, then draw crisp white-tinted core on top
-                        for (i in lines.indices) {
-                            canvas.drawText(lines[i], 0f, startY + i * lineHeight, paint)
-                        }
-                        paint.color = Color.argb(alpha, 255, 255, 255)
-                    }
-                    else -> Unit
-                }
-            }
-
             for (i in lines.indices) {
                 canvas.drawText(lines[i], 0f, startY + i * lineHeight, paint)
             }
