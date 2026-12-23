@@ -14,47 +14,59 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 14 pure, clean typography faces (11 bundled real TTF fonts + 3 clean system faces).
+ * 26 pure, clean typography faces (23 bundled real TTF fonts + 3 clean system faces).
  * Pure lettering only — no gaudy ad/neon/3D effects.
  */
 enum class PhotoTextFontStyle(
     val label: String,
     val assetPath: String? = null
 ) {
-    // 7 distinct bundled Chinese pure typefaces (SIL OFL)
+    // 13 distinct bundled Chinese / CJK pure typefaces (SIL OFL)
     ZCOOL_XIAOWEI("小薇宋体", "fonts/zcool_xiaowei.ttf"),
+    ZEN_OLD_MINCHO("古风明朝", "fonts/zen_old_mincho.ttf"),
+    KLEE_ONE("教科书楷", "fonts/klee_one.ttf"),
     MA_SHAN_ZHENG("马善政楷书", "fonts/ma_shan_zheng.ttf"),
+    YUJI_SYUKU("佑字毛笔", "fonts/yuji_syuku.ttf"),
     ZHI_MANG_XING("志莽行书", "fonts/zhi_mang_xing.ttf"),
     LONG_CANG("龙藏手写", "fonts/long_cang.ttf"),
     LIU_JIAN_MAO_CAO("流江草书", "fonts/liu_jian_mao_cao.ttf"),
+    ZEN_MARU_GOTHIC("日系圆体", "fonts/zen_maru_gothic.ttf"),
     ZCOOL_HUANGYOU("庆科黄油", "fonts/zcool_huangyou.ttf"),
+    HACHI_MARU_POP("少女手写", "fonts/hachi_maru_pop.ttf"),
     ZCOOL_KUAILE("站酷快乐", "fonts/zcool_kuaile.ttf"),
+    DOT_GOTHIC16("复古像素", "fonts/dot_gothic16.ttf"),
 
     // 3 clean system pure faces
     THIN_SANS("极细黑体", null),
     SANS_BOLD("现代黑体", null),
     CLASSIC_SERIF("经典宋体", null),
 
-    // 4 distinct bundled English / editorial pure typefaces (SIL OFL)
+    // 10 distinct bundled English / editorial pure typefaces (SIL OFL)
     CORMORANT("杂志衬线", "fonts/cormorant_garamond.ttf"),
+    PLAYFAIR("时尚衬线", "fonts/playfair_display.ttf"),
     CINZEL("电影大写", "fonts/cinzel.ttf"),
+    BEBAS_NEUE("海报窄黑", "fonts/bebas_neue.ttf"),
+    JOSEFIN_SANS("几何极简", "fonts/josefin_sans.ttf"),
     DANCING_SCRIPT("英文花体", "fonts/dancing_script.ttf"),
+    GREAT_VIBES("法式花体", "fonts/great_vibes.ttf"),
+    SACRAMENTO("纤细签名", "fonts/sacramento.ttf"),
+    CAVEAT("随性手写", "fonts/caveat.ttf"),
     SPACE_MONO("打字机", "fonts/space_mono.ttf");
 
     fun letterSpacing(): Float = when (this) {
         THIN_SANS -> 0.16f
-        CINZEL -> 0.12f
-        SPACE_MONO -> 0.06f
-        ZCOOL_XIAOWEI, CLASSIC_SERIF, CORMORANT -> 0.04f
+        CINZEL, JOSEFIN_SANS -> 0.12f
+        BEBAS_NEUE, SPACE_MONO -> 0.06f
+        ZCOOL_XIAOWEI, ZEN_OLD_MINCHO, CLASSIC_SERIF, CORMORANT, PLAYFAIR -> 0.04f
         else -> 0.02f
     }
 
     fun fallbackTypeface(): Typeface = when (this) {
-        THIN_SANS -> Typeface.create("sans-serif-thin", Typeface.NORMAL)
-        SANS_BOLD -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        CLASSIC_SERIF, ZCOOL_XIAOWEI, CORMORANT, CINZEL -> Typeface.create(Typeface.SERIF, Typeface.NORMAL)
-        SPACE_MONO -> Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
-        DANCING_SCRIPT, LONG_CANG, ZHI_MANG_XING, LIU_JIAN_MAO_CAO -> Typeface.create("cursive", Typeface.NORMAL)
+        THIN_SANS, JOSEFIN_SANS -> Typeface.create("sans-serif-thin", Typeface.NORMAL)
+        SANS_BOLD, BEBAS_NEUE -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        CLASSIC_SERIF, ZCOOL_XIAOWEI, ZEN_OLD_MINCHO, CORMORANT, PLAYFAIR, CINZEL -> Typeface.create(Typeface.SERIF, Typeface.NORMAL)
+        SPACE_MONO, DOT_GOTHIC16 -> Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+        DANCING_SCRIPT, GREAT_VIBES, SACRAMENTO, CAVEAT, LONG_CANG, ZHI_MANG_XING, LIU_JIAN_MAO_CAO, KLEE_ONE, HACHI_MARU_POP -> Typeface.create("cursive", Typeface.NORMAL)
         else -> Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
     }
 }
