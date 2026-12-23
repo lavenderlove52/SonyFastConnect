@@ -619,8 +619,8 @@ private fun StudioSliderRow(
 private fun StudioPill(
     label: String,
     active: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
 ) {
     Box(
         modifier = modifier
