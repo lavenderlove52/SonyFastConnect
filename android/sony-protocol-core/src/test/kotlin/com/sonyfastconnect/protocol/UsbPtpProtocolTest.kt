@@ -116,4 +116,39 @@ class UsbPtpProtocolTest {
         assertEquals(PtpResponseCode.OK, resp.code)
         assertContentEquals(byteArrayOf(1, 2, 3, 4), resp.data)
     }
+
+    @Test
+    fun channelHandlesUnknownLengthDataContainer() {
+        // ISO 15740 0xFFFFFFFF (-1) unknown-length DATA container terminated by a short packet (< 512)
+        val header = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(-1)
+            .putShort(PtpContainerType.DATA.toShort())
+            .putShort(PtpOpCode.GET_OBJECT.toShort())
+            .putInt(1)
+            .array()
+        val body1 = ByteArray(500) { 0x2A } // 12 + 500 = 512 (exact maxPacketSizeIn)
+        val body2 = ByteArray(100) { 0x3B } // short packet -> ends DATA container
+        val respBytes = UsbPtpChannel.encodeContainer(PtpContainerType.RESPONSE, PtpResponseCode.OK, 1)
+        val reads = ArrayDeque<ByteArray>().apply {
+            add(header + body1)
+            add(body2)
+            add(respBytes)
+        }
+        val fake = object : UsbBulkTransport {
+            override val maxPacketSizeIn = 512
+            override val maxPacketSizeOut = 512
+            override fun bulkWrite(data: ByteArray, timeoutMs: Int) {}
+            override fun bulkRead(buffer: ByteArray, timeoutMs: Int): Int {
+                val next = reads.removeFirstOrNull() ?: return 0
+                System.arraycopy(next, 0, buffer, 0, next.size)
+                return next.size
+            }
+            override fun close() {}
+        }
+        val resp = UsbPtpChannel(fake).execute(PtpOpCode.GET_OBJECT, intArrayOf(PtpOpCode.SONY_LIVEVIEW_OBJECT_HANDLE))
+        assertEquals(PtpResponseCode.OK, resp.code)
+        assertEquals(600, resp.data.size)
+        assertEquals(0x2A, resp.data[0].toInt())
+        assertEquals(0x3B, resp.data[599].toInt())
+    }
 }

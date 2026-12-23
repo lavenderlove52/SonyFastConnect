@@ -163,6 +163,24 @@ class UsbPtpChannel(private val transport: UsbBulkTransport) {
         val code = header.short.toInt() and 0xFFFF
         val txId = header.int
 
+        // ISO 15740 Section 7.1.1: totalLength == 0xFFFFFFFF (-1) means unknown/streaming length;
+        // read Bulk-In packets until a short packet (< maxPacketSizeIn) or ZLP (0 bytes).
+        if (totalLength == -1) {
+            val maxPkt = transport.maxPacketSizeIn.coerceAtLeast(64)
+            val out = ByteArrayOutputStream(64 * 1024)
+            if (extraCount > 0) {
+                out.write(extraBuf, extraStart, extraCount)
+            }
+            var transferDone = (firstCount % maxPkt != 0)
+            while (!transferDone) {
+                val n = transport.bulkRead(chunk, timeoutMs)
+                if (n <= 0) break
+                out.write(chunk, 0, n)
+                if (n % maxPkt != 0) break
+            }
+            return RawContainer(type = type, code = code, transactionId = txId, payload = out.toByteArray())
+        }
+
         if (totalLength < 12 || totalLength > 256 * 1024 * 1024) {
             throw UsbPtpException("Invalid USB-PTP container length: $totalLength")
         }

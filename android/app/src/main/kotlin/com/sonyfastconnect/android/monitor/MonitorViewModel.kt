@@ -730,6 +730,8 @@ class MonitorViewModel : ViewModel() {
             var frameCount = 0
             var windowStart = SystemClock.elapsedRealtime()
             var lastFrameMs = 0L
+            var consecutiveErrors = 0
+            var consecutiveNulls = 0
             val decodeOpts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
@@ -748,9 +750,17 @@ class MonitorViewModel : ViewModel() {
                 try {
                     val jpeg = activeSession.fetchLiveViewFrame()
                     if (jpeg == null) {
-                        delay(20)
+                        consecutiveNulls++
+                        if (consecutiveNulls == 25 && _uiState.value.liveFrame == null) {
+                            _uiState.update {
+                                it.copy(statusText = "等待相机出画面：请退出相机菜单/回放并轻按快门")
+                            }
+                        }
+                        delay(40)
                         continue
                     }
+                    consecutiveNulls = 0
+                    consecutiveErrors = 0
                     val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, decodeOpts)
                     if (decoded != null) {
                         lastFrameMs = SystemClock.elapsedRealtime()
@@ -783,8 +793,14 @@ class MonitorViewModel : ViewModel() {
                             )
                         }
                     }
-                } catch (_: Throwable) {
+                } catch (e: Throwable) {
                     if (!isActive) break
+                    consecutiveErrors++
+                    if (consecutiveErrors == 3 || consecutiveErrors % 15 == 0) {
+                        _uiState.update {
+                            it.copy(statusText = "取景异常：${e.message ?: e.javaClass.simpleName}")
+                        }
+                    }
                     delay(120)
                 }
             }

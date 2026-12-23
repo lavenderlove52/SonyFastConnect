@@ -56,12 +56,16 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     var isConnected: Boolean = false
         private set
 
+    @Volatile
+    private var skipLiveViewObjectInfo: Boolean = false
+
     var deviceSummary: UsbCameraDeviceSummary? = null
         private set
 
     /** Runs the standard Sony USB PC Remote handshake (OpenSession -> GetDeviceInfo -> SDIOConnect 1/2/3). */
     suspend fun connect(): UsbCameraDeviceSummary = withContext(Dispatchers.IO) {
         commandMutex.withLock {
+            skipLiveViewObjectInfo = false
             // 1. Open PTP Session 1
             val openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1))
             if (openResp.code != PtpResponseCode.OK && openResp.code != PtpResponseCode.SESSION_ALREADY_OPEN) {
@@ -76,10 +80,14 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             channel.execute(PtpOpCode.SONY_SDIO_CONNECT, intArrayOf(1, 0, 0))
             channel.execute(PtpOpCode.SONY_SDIO_CONNECT, intArrayOf(2, 0, 0))
 
-            // Try protocol version 0x12C (300, A7M5/newer) first, fallback to 0xC8 (200, α6400)
-            val extResp = channel.execute(PtpOpCode.SONY_SDIO_GET_EXT_DEV_INFO, intArrayOf(0x0000012C))
+            // α6400 / older BIONZ X bodies natively use protocol 0xC8 (200); newer BIONZ XR (A7M5/A7IV) use 0x12C (300).
+            val isLegacyBionzX = listOf("6400", "6100", "6600", "6500", "6300", "6000", "7M3", "7RM3", "7M2", "7RM2")
+                .any { summary.model.contains(it, ignoreCase = true) }
+            val primaryVer = if (isLegacyBionzX) 0x000000C8 else 0x0000012C
+            val fallbackVer = if (isLegacyBionzX) 0x0000012C else 0x000000C8
+            val extResp = channel.execute(PtpOpCode.SONY_SDIO_GET_EXT_DEV_INFO, intArrayOf(primaryVer))
             if (extResp.code != PtpResponseCode.OK) {
-                channel.execute(PtpOpCode.SONY_SDIO_GET_EXT_DEV_INFO, intArrayOf(0x000000C8))
+                channel.execute(PtpOpCode.SONY_SDIO_GET_EXT_DEV_INFO, intArrayOf(fallbackVer))
             }
 
             val connect3 = channel.execute(PtpOpCode.SONY_SDIO_CONNECT, intArrayOf(3, 0, 0))
@@ -97,12 +105,26 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     suspend fun fetchLiveViewFrame(): ByteArray? = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
         commandMutex.withLock {
+            // α6400 / BIONZ X bodies require GetObjectInfo(0xFFFFC002) to prepare/verify the LiveView buffer first.
+            if (!skipLiveViewObjectInfo) {
+                val infoResp = channel.execute(
+                    opCode = PtpOpCode.GET_OBJECT_INFO,
+                    parameters = intArrayOf(PtpOpCode.SONY_LIVEVIEW_OBJECT_HANDLE),
+                    timeoutMs = 1500
+                )
+                when (infoResp.code) {
+                    PtpResponseCode.OK -> Unit
+                    PtpResponseCode.DEVICE_BUSY, 0x2009 -> return@withLock null
+                    PtpResponseCode.OP_NOT_SUPPORTED -> skipLiveViewObjectInfo = true
+                    else -> Unit
+                }
+            }
             val resp = channel.execute(
                 opCode = PtpOpCode.GET_OBJECT,
                 parameters = intArrayOf(PtpOpCode.SONY_LIVEVIEW_OBJECT_HANDLE),
                 timeoutMs = 2000
             )
-            if (resp.code == PtpResponseCode.DEVICE_BUSY || resp.data.isEmpty()) {
+            if (resp.code == PtpResponseCode.DEVICE_BUSY || resp.code == 0x2009 || resp.data.isEmpty()) {
                 return@withLock null
             }
             if (resp.code != PtpResponseCode.OK) {
@@ -354,7 +376,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
          */
         fun extractJpegFromLiveViewPayload(payload: ByteArray): ByteArray? {
             var soi = -1
-            val searchLimit = minOf(payload.size - 1, 256)
+            val searchLimit = minOf(payload.size - 1, 4096)
             for (i in 0 until searchLimit) {
                 if ((payload[i].toInt() and 0xFF) == 0xFF && (payload[i + 1].toInt() and 0xFF) == 0xD8) {
                     soi = i
