@@ -615,8 +615,13 @@ class MonitorViewModel : ViewModel() {
         }
         viewModelScope.launch {
             try {
-                activeSession!!.setTouchFocus(nx, ny)
-                _uiState.update { it.copy(statusText = "触控对焦完成") }
+                val movedPoint = activeSession!!.setTouchFocus(nx, ny)
+                _uiState.update {
+                    it.copy(
+                        statusText = if (movedPoint) "触控对焦完成"
+                        else "已触发对焦（请把对焦区域切为「点:S/M/L」自由点以精确指哪打哪）"
+                    )
+                }
             } catch (e: Throwable) {
                 _uiState.update { it.copy(statusText = "触控对焦不支持或失败：${e.message}") }
             }

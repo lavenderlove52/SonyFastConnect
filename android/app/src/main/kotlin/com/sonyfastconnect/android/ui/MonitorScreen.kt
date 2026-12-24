@@ -370,31 +370,35 @@ private fun ViewfinderBox(
                 val cy = size.height / 2f
                 val drawX = (rawX - cx) * state.zoomScale + cx + state.panX
                 val drawY = (rawY - cy) * state.zoomScale + cy + state.panY
-                val boxDp = when (focusAreaRaw) {
-                    0x0105, 0x0208 -> 34.dp
-                    0x0101, 0x0204 -> 46.dp
-                    0x0102, 0x0205, 0x0003, 0x0203 -> 68.dp
-                    0x0104, 0x0207 -> 84.dp
-                    0x0103, 0x0206 -> 98.dp
-                    0x0002, 0x0202 -> 128.dp
-                    0x0001, 0x0201 -> 172.dp
-                    else -> 68.dp
+                val sidePx = minOf(rect.width, rect.height)
+                val minBoxPx = 14.dp.toPx()
+                val (boxW, boxH) = when (focusAreaRaw) {
+                    0x0001, 0x0201 -> (rect.width * 0.44f).coerceAtLeast(24.dp.toPx()) to (rect.height * 0.34f).coerceAtLeast(24.dp.toPx())
+                    0x0002, 0x0202 -> (sidePx * 0.28f).coerceAtLeast(minBoxPx).let { it to it }
+                    0x0003, 0x0203 -> (sidePx * 0.14f).coerceAtLeast(minBoxPx).let { it to it }
+                    0x0105, 0x0208 -> (sidePx * 0.042f).coerceAtLeast(minBoxPx).let { it to it }
+                    0x0101, 0x0204 -> (sidePx * 0.062f).coerceAtLeast(minBoxPx).let { it to it }
+                    0x0102, 0x0205 -> (sidePx * 0.105f).coerceAtLeast(minBoxPx).let { it to it }
+                    0x0103, 0x0206 -> (sidePx * 0.165f).coerceAtLeast(minBoxPx).let { it to it }
+                    0x0106, 0x0209 -> (sidePx * 0.23f).coerceAtLeast(minBoxPx).let { it to it }
+                    0x0104, 0x0207 -> (sidePx * 0.075f).coerceAtLeast(minBoxPx).let { it to it }
+                    else -> (sidePx * 0.105f).coerceAtLeast(minBoxPx).let { it to it }
                 }
-                val boxW = boxDp.toPx()
                 drawRect(
                     color = CameraGold,
-                    topLeft = Offset(drawX - boxW / 2f, drawY - boxW / 2f),
-                    size = Size(boxW, boxW),
-                    style = Stroke(width = 2.dp.toPx())
+                    topLeft = Offset(drawX - boxW / 2f, drawY - boxH / 2f),
+                    size = Size(boxW, boxH),
+                    style = Stroke(width = 1.8.dp.toPx())
                 )
-                // Inner center dot for expanded/zone/wide areas
-                if (boxDp >= 84.dp) {
-                    val innerW = 24.dp.toPx()
+                // Outer dashed hint for Expanded Spot (0x0104 / 0x0207)
+                if (focusAreaRaw == 0x0104 || focusAreaRaw == 0x0207) {
+                    val outerW = boxW * 1.55f
+                    val outerH = boxH * 1.55f
                     drawRect(
-                        color = CameraGold.copy(alpha = 0.7f),
-                        topLeft = Offset(drawX - innerW / 2f, drawY - innerW / 2f),
-                        size = Size(innerW, innerW),
-                        style = Stroke(width = 1.2.dp.toPx())
+                        color = CameraGold.copy(alpha = 0.65f),
+                        topLeft = Offset(drawX - outerW / 2f, drawY - outerH / 2f),
+                        size = Size(outerW, outerH),
+                        style = Stroke(width = 1.1.dp.toPx())
                     )
                 }
             }

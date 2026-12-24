@@ -66,6 +66,9 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     private var negotiatedProtocolVersion: Int = 0x0000012C
 
     @Volatile
+    private var pendingCaptureInRam: Boolean = false
+
+    @Volatile
     var isMtpOnlyMode: Boolean = false
         private set
 
@@ -86,8 +89,20 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             skipLiveViewObjectInfo = false
             liveViewPrimed = false
             isMtpOnlyMode = false
-            // 1. Open PTP Session 1
-            val openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1))
+            pendingCaptureInRam = false
+
+            // Flush any stale Bulk-In bytes / halted endpoints left from a previous app exit.
+            runCatching { transport.recoverPipe() }
+
+            // 1. Open PTP Session 1. If the camera still holds an orphaned session from a prior
+            // ungraceful exit, cleanly close and reopen it so SDIOConnect(1/2/3) won't fail.
+            var openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
+            if (openResp.code == PtpResponseCode.SESSION_ALREADY_OPEN) {
+                runCatching { channel.execute(PtpOpCode.CLOSE_SESSION, timeoutMs = 1500) }
+                delay(180)
+                runCatching { transport.recoverPipe() }
+                openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
+            }
             if (openResp.code != PtpResponseCode.OK && openResp.code != PtpResponseCode.SESSION_ALREADY_OPEN) {
                 throw UsbPtpException("OpenSession failed: 0x${openResp.code.toString(16)}", openResp.code)
             }
@@ -247,6 +262,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     /** Triggers S1 half-press -> S2 full-press -> guaranteed release via `0x9207`, then drains PC Remote buffer. */
     suspend fun triggerShutter() = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
+        pendingCaptureInRam = true
         sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 2)
         try {
             delay(120)
@@ -260,16 +276,26 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
         }
         // Let the shot land in the PC Remote RAM buffer and drain it so movie REC isn't blocked later.
         delay(250)
-        runCatching { drainPendingCaptures(maxObjects = 3) }
+        val drained = runCatching { drainPendingCaptures(maxObjects = 3) }.getOrDefault(0)
+        if (drained > 0) {
+            pendingCaptureInRam = false
+        }
     }
 
-    /** Toggles movie recording via `0xD2C8`, draining any pending PC Remote capture buffer first. */
+    /**
+     * Toggles movie recording via `0xD2C8`.
+     * Only drains `0xFFFFC001` if a still photo was actually captured in this session (never sends
+     * `GetObjectInfo(0xFFFFC001)` while actively recording, which can stall α6400's USB pipe).
+     */
     suspend fun toggleMovieRecord() = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
-        runCatching { drainPendingCaptures(maxObjects = 5) }
+        if (pendingCaptureInRam) {
+            runCatching { drainPendingCaptures(maxObjects = 3) }
+            pendingCaptureInRam = false
+        }
         sendControlU16(SonyControlCode.MOVIE_RECORD, 2)
         try {
-            delay(100)
+            delay(150)
         } finally {
             withContext(NonCancellable) {
                 runCatching { sendControlU16(SonyControlCode.MOVIE_RECORD, 1) }
@@ -308,15 +334,15 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     /**
      * Touch AF / Tracking at normalized `[0, 1] x [0, 1]` sensor coordinates (mapped to Sony 639x479 grid),
      * followed by an S1 half-press (`0xD2C1`) so the lens actually focuses immediately without pressing the
-     * physical shutter button.
+     * physical shutter button. Returns `true` if the camera accepted the AF point move, `false` if only S1 AF ran.
      */
-    suspend fun setTouchFocus(nx: Float, ny: Float) = withContext(Dispatchers.IO) {
+    suspend fun setTouchFocus(nx: Float, ny: Float): Boolean = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
         val x = (nx.coerceIn(0f, 1f) * 639f).toInt()
         val y = (ny.coerceIn(0f, 1f) * 479f).toInt()
         val packed = (x shl 16) or (y and 0xFFFF)
         val payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(packed).array()
-        commandMutex.withLock {
+        val movedPoint = commandMutex.withLock {
             var resp = channel.execute(
                 opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
                 parameters = intArrayOf(SonyControlCode.REMOTE_TOUCH),
@@ -331,12 +357,13 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
                 )
             }
             if (resp.code != PtpResponseCode.OK) {
-                channel.execute(
+                resp = channel.execute(
                     opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
                     parameters = intArrayOf(SonyControlCode.AF_AREA_POSITION),
                     dataOut = payload
                 )
             }
+            resp.code == PtpResponseCode.OK
         }
         // 0xD2DC only moves the AF point; trigger S1 half-press so the camera actually focuses immediately.
         sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 2)
@@ -347,6 +374,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
                 runCatching { sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 1) }
             }
         }
+        movedPoint
     }
 
     /** Cancels active Touch Tracking via `0xD2E5`. */
