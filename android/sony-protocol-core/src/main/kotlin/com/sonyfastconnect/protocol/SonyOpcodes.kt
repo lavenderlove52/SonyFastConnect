@@ -22,7 +22,10 @@ object PtpOpCode {
     const val SONY_SDIO_CONTROL_DEVICE = 0x9207
     const val SONY_GET_ALL_EXT_PROPS = 0x9209
 
-    // Special object handle for USB PC Remote LiveView JPEG stream
+    // Special object handles for USB PC Remote:
+    // 0xFFFFC001 = captured still photo waiting in camera RAM buffer (must be drained or camera blocks REC)
+    // 0xFFFFC002 = LiveView JPEG stream
+    const val SONY_CAPTURE_OBJECT_HANDLE = 0xFFFFC001.toInt()
     const val SONY_LIVEVIEW_OBJECT_HANDLE = 0xFFFFC002.toInt()
 }
 
@@ -40,6 +43,7 @@ object PtpResponseCode {
     const val INVALID_TRANSACTION = 0x2004
     const val OP_NOT_SUPPORTED = 0x2005
     const val PARAMETER_NOT_SUPPORTED = 0x2006
+    const val INVALID_OBJECT_HANDLE = 0x2009
     const val DEVICE_BUSY = 0x2019
     const val SESSION_ALREADY_OPEN = 0x201E
 }

@@ -755,7 +755,7 @@ class MonitorViewModel : ViewModel() {
                                 it.copy(statusText = "等待相机出画面：请退出相机菜单/回放并轻按快门")
                             }
                         }
-                        delay(40)
+                        delay(if (consecutiveNulls < 5) 6L else 25L)
                         continue
                     }
                     consecutiveNulls = 0
@@ -811,7 +811,7 @@ class MonitorViewModel : ViewModel() {
         propertyPollJob?.cancel()
         propertyPollJob = viewModelScope.launch(Dispatchers.IO) {
             while (isActive && !pausedForBackground) {
-                delay(1500)
+                delay(3000)
                 refreshProperties()
             }
         }

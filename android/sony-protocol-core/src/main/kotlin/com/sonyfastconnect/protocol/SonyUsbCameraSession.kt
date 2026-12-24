@@ -59,22 +59,54 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     @Volatile
     private var skipLiveViewObjectInfo: Boolean = false
 
+    @Volatile
+    private var liveViewPrimed: Boolean = false
+
+    @Volatile
+    private var negotiatedProtocolVersion: Int = 0x0000012C
+
+    @Volatile
+    var isMtpOnlyMode: Boolean = false
+        private set
+
+    @Volatile
+    var supportsMediaListing: Boolean = true
+        private set
+
     var deviceSummary: UsbCameraDeviceSummary? = null
         private set
 
-    /** Runs the standard Sony USB PC Remote handshake (OpenSession -> GetDeviceInfo -> SDIOConnect 1/2/3). */
+    /**
+     * Runs the Sony USB handshake:
+     * - In "PC Remote" mode (`0x9201` advertised): OpenSession -> GetDeviceInfo -> SDIOConnect(1/2/3).
+     * - In "MTP" mode (`0x1007` advertised, no `0x9201`): OpenSession -> GetDeviceInfo (for fast USB gallery import on α6400).
+     */
     suspend fun connect(): UsbCameraDeviceSummary = withContext(Dispatchers.IO) {
         commandMutex.withLock {
             skipLiveViewObjectInfo = false
+            liveViewPrimed = false
+            isMtpOnlyMode = false
             // 1. Open PTP Session 1
             val openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1))
             if (openResp.code != PtpResponseCode.OK && openResp.code != PtpResponseCode.SESSION_ALREADY_OPEN) {
                 throw UsbPtpException("OpenSession failed: 0x${openResp.code.toString(16)}", openResp.code)
             }
 
-            // 2. GetDeviceInfo
+            // 2. GetDeviceInfo (parse model + supported PTP operations)
             val infoResp = channel.execute(PtpOpCode.GET_DEVICE_INFO)
-            val summary = parseDeviceInfoSummary(infoResp.data)
+            val parsedInfo = parseDeviceInfo(infoResp.data)
+            val summary = parsedInfo.summary
+            val ops = parsedInfo.operationsSupported
+            val hasRemoteOps = ops.isEmpty() || (PtpOpCode.SONY_SDIO_CONNECT in ops)
+            supportsMediaListing = ops.isEmpty() || (PtpOpCode.GET_OBJECT_HANDLES in ops)
+
+            if (!hasRemoteOps && supportsMediaListing) {
+                // Camera is in USB MTP mode (e.g. α6400 switched to MTP for wired SD card import).
+                isMtpOnlyMode = true
+                deviceSummary = summary
+                isConnected = true
+                return@withLock summary
+            }
 
             // 3. Sony SDIO PC Remote handshake (phase 1 -> phase 2 -> GetExtDevInfo -> phase 3)
             channel.execute(PtpOpCode.SONY_SDIO_CONNECT, intArrayOf(1, 0, 0))
@@ -86,8 +118,11 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             val primaryVer = if (isLegacyBionzX) 0x000000C8 else 0x0000012C
             val fallbackVer = if (isLegacyBionzX) 0x0000012C else 0x000000C8
             val extResp = channel.execute(PtpOpCode.SONY_SDIO_GET_EXT_DEV_INFO, intArrayOf(primaryVer))
-            if (extResp.code != PtpResponseCode.OK) {
+            negotiatedProtocolVersion = if (extResp.code == PtpResponseCode.OK) {
+                primaryVer
+            } else {
                 channel.execute(PtpOpCode.SONY_SDIO_GET_EXT_DEV_INFO, intArrayOf(fallbackVer))
+                fallbackVer
             }
 
             val connect3 = channel.execute(PtpOpCode.SONY_SDIO_CONNECT, intArrayOf(3, 0, 0))
@@ -107,17 +142,20 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     /** Fetches a single LiveView JPEG frame via USB-PTP `GetObject(0xFFFFC002)`. Returns `null` if busy. */
     suspend fun fetchLiveViewFrame(): ByteArray? = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
+        if (isMtpOnlyMode) return@withContext null
         commandMutex.withLock {
-            // α6400 / BIONZ X bodies require GetObjectInfo(0xFFFFC002) to prepare/verify the LiveView buffer first.
-            if (!skipLiveViewObjectInfo) {
+            // α6400 / BIONZ X bodies require GetObjectInfo(0xFFFFC002) to prime the LiveView buffer once
+            // (and after a busy/stale gap), NOT on every single frame — skipping per-frame GetObjectInfo
+            // cuts USB-PTP round-trips in half and substantially raises LiveView FPS.
+            if (!skipLiveViewObjectInfo && !liveViewPrimed) {
                 val infoResp = channel.execute(
                     opCode = PtpOpCode.GET_OBJECT_INFO,
                     parameters = intArrayOf(PtpOpCode.SONY_LIVEVIEW_OBJECT_HANDLE),
                     timeoutMs = 1500
                 )
                 when (infoResp.code) {
-                    PtpResponseCode.OK -> Unit
-                    PtpResponseCode.DEVICE_BUSY, 0x2009 -> return@withLock null
+                    PtpResponseCode.OK -> liveViewPrimed = true
+                    PtpResponseCode.DEVICE_BUSY, PtpResponseCode.INVALID_OBJECT_HANDLE -> return@withLock null
                     PtpResponseCode.OP_NOT_SUPPORTED -> skipLiveViewObjectInfo = true
                     else -> Unit
                 }
@@ -127,12 +165,15 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
                 parameters = intArrayOf(PtpOpCode.SONY_LIVEVIEW_OBJECT_HANDLE),
                 timeoutMs = 2000
             )
-            if (resp.code == PtpResponseCode.DEVICE_BUSY || resp.code == 0x2009 || resp.data.isEmpty()) {
+            if (resp.code == PtpResponseCode.DEVICE_BUSY || resp.code == PtpResponseCode.INVALID_OBJECT_HANDLE || resp.data.isEmpty()) {
+                liveViewPrimed = false
                 return@withLock null
             }
             if (resp.code != PtpResponseCode.OK) {
+                liveViewPrimed = false
                 throw UsbPtpException("LiveView GetObject failed: 0x${resp.code.toString(16)}", resp.code)
             }
+            liveViewPrimed = true
             extractJpegFromLiveViewPayload(resp.data)
         }
     }
@@ -140,12 +181,16 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     /** Reads all extended Sony properties via `0x9209`. */
     suspend fun fetchProperties(): Map<Int, SonyDeviceProperty> = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
+        if (isMtpOnlyMode) return@withContext emptyMap()
         commandMutex.withLock {
             val resp = channel.execute(PtpOpCode.SONY_GET_ALL_EXT_PROPS, intArrayOf(0))
             if (resp.code != PtpResponseCode.OK) {
                 throw UsbPtpException("GetAllExtProps failed: 0x${resp.code.toString(16)}", resp.code)
             }
-            SonyDeviceProperty.parseAllFrom9209(resp.data)
+            SonyDeviceProperty.parseAllFrom9209(
+                data = resp.data,
+                dualEnumArrays = negotiatedProtocolVersion >= 0x0000012C
+            )
         }
     }
 
@@ -165,7 +210,41 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
         }
     }
 
-    /** Triggers S1 half-press -> S2 full-press -> guaranteed release via `0x9207`. */
+    /**
+     * Drains any captured still photos waiting in the camera's PC Remote RAM buffer (`0xFFFFC001`).
+     * In α6400 USB PC Remote mode ("PC Only" or "PC+Camera"), Sony holds each shot in RAM until
+     * the host reads `0xFFFFC001`; while anything sits in that buffer, movie recording (`0xD2C8`)
+     * is rejected by the camera with "Writing to memory card / 文件正在写入中".
+     */
+    suspend fun drainPendingCaptures(maxObjects: Int = 5): Int = withContext(Dispatchers.IO) {
+        if (!isConnected) return@withContext 0
+        var drained = 0
+        for (i in 0 until maxObjects) {
+            val hasPending = commandMutex.withLock {
+                val info = channel.execute(
+                    opCode = PtpOpCode.GET_OBJECT_INFO,
+                    parameters = intArrayOf(PtpOpCode.SONY_CAPTURE_OBJECT_HANDLE),
+                    timeoutMs = 1500
+                )
+                info.code == PtpResponseCode.OK
+            }
+            if (!hasPending) break
+            val ok = commandMutex.withLock {
+                val obj = channel.execute(
+                    opCode = PtpOpCode.GET_OBJECT,
+                    parameters = intArrayOf(PtpOpCode.SONY_CAPTURE_OBJECT_HANDLE),
+                    timeoutMs = 15_000
+                )
+                obj.code == PtpResponseCode.OK
+            }
+            if (!ok) break
+            drained++
+            delay(50)
+        }
+        drained
+    }
+
+    /** Triggers S1 half-press -> S2 full-press -> guaranteed release via `0x9207`, then drains PC Remote buffer. */
     suspend fun triggerShutter() = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
         sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 2)
@@ -179,31 +258,58 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
                 runCatching { sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 1) }
             }
         }
+        // Let the shot land in the PC Remote RAM buffer and drain it so movie REC isn't blocked later.
+        delay(250)
+        runCatching { drainPendingCaptures(maxObjects = 3) }
     }
 
-    /** Toggles movie recording via `0xD2C8`. */
+    /** Toggles movie recording via `0xD2C8`, draining any pending PC Remote capture buffer first. */
     suspend fun toggleMovieRecord() = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
+        runCatching { drainPendingCaptures(maxObjects = 5) }
         sendControlU16(SonyControlCode.MOVIE_RECORD, 2)
-        delay(100)
-        sendControlU16(SonyControlCode.MOVIE_RECORD, 1)
+        try {
+            delay(100)
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { sendControlU16(SonyControlCode.MOVIE_RECORD, 1) }
+            }
+        }
     }
 
-    /** Steps manual focus (`step` in -7..+7, negative = near, positive = far) via `0xD2D1`. */
+    /**
+     * Steps manual focus (`step` in -7..+7, negative = near, positive = far) via `0xD2D1`.
+     * Tries `0x9207` (SDIO Control Device) first and falls back to `0x9205` (SetExtDeviceProp)
+     * for α6400 / BIONZ X firmware that exposes `0xD2D1` as an extended device property.
+     */
     suspend fun stepManualFocus(step: Int) = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
         val clamped = step.coerceIn(-7, 7).toShort()
         val payload = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(clamped).array()
         commandMutex.withLock {
-            channel.execute(
+            var resp = channel.execute(
                 opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
                 parameters = intArrayOf(SonyControlCode.MANUAL_FOCUS_STEP),
                 dataOut = payload
             )
+            if (resp.code != PtpResponseCode.OK) {
+                resp = channel.execute(
+                    opCode = PtpOpCode.SONY_SET_EXT_DEVICE_PROP,
+                    parameters = intArrayOf(SonyControlCode.MANUAL_FOCUS_STEP),
+                    dataOut = payload
+                )
+            }
+            if (resp.code != PtpResponseCode.OK) {
+                throw UsbPtpException("MF 调焦失败 (0x${resp.code.toString(16)})，请确认相机处于 MF 模式", resp.code)
+            }
         }
     }
 
-    /** Touch AF / Tracking at normalized `[0, 1] x [0, 1]` sensor coordinates (mapped to Sony 639x479 grid). */
+    /**
+     * Touch AF / Tracking at normalized `[0, 1] x [0, 1]` sensor coordinates (mapped to Sony 639x479 grid),
+     * followed by an S1 half-press (`0xD2C1`) so the lens actually focuses immediately without pressing the
+     * physical shutter button.
+     */
     suspend fun setTouchFocus(nx: Float, ny: Float) = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
         val x = (nx.coerceIn(0f, 1f) * 639f).toInt()
@@ -211,18 +317,34 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
         val packed = (x shl 16) or (y and 0xFFFF)
         val payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(packed).array()
         commandMutex.withLock {
-            val resp = channel.execute(
+            var resp = channel.execute(
                 opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
                 parameters = intArrayOf(SonyControlCode.REMOTE_TOUCH),
                 dataOut = payload
             )
             if (resp.code != PtpResponseCode.OK) {
-                // Fallback to AF_AREA_POSITION for α6400 / older firmware
+                // α6400 / BIONZ X uses SetExtDeviceProp(0x9205) or SDIOControl(0x9207) on 0xD2DC (Flexible Spot)
+                resp = channel.execute(
+                    opCode = PtpOpCode.SONY_SET_EXT_DEVICE_PROP,
+                    parameters = intArrayOf(SonyControlCode.AF_AREA_POSITION),
+                    dataOut = payload
+                )
+            }
+            if (resp.code != PtpResponseCode.OK) {
                 channel.execute(
                     opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
                     parameters = intArrayOf(SonyControlCode.AF_AREA_POSITION),
                     dataOut = payload
                 )
+            }
+        }
+        // 0xD2DC only moves the AF point; trigger S1 half-press so the camera actually focuses immediately.
+        sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 2)
+        try {
+            delay(450)
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 1) }
             }
         }
     }
@@ -238,6 +360,9 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     /** Enumerates photos/RAW files on the camera's SD card via standard USB-PTP (newest first, cancellable). */
     suspend fun listMediaItems(limit: Int = 200): List<UsbCameraMediaItem> = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
+        if (!supportsMediaListing) {
+            throw UsbPtpException("当前相机在 USB「电脑遥控」模式下不开放 SD 卡相册；如需有线读卡导图，请把相机「USB 连接」切为「MTP」后重新连接")
+        }
         val allHandles = commandMutex.withLock {
             val storageResp = channel.execute(PtpOpCode.GET_STORAGE_IDS, timeoutMs = 4000)
             val storageIds = if (storageResp.code == PtpResponseCode.OK) {
@@ -424,8 +549,13 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             }
         }
 
-        private fun parseDeviceInfoSummary(data: ByteArray): UsbCameraDeviceSummary {
-            if (data.size < 16) return UsbCameraDeviceSummary("Sony", "Sony Camera", "")
+        private data class ParsedDeviceInfo(
+            val summary: UsbCameraDeviceSummary,
+            val operationsSupported: Set<Int>
+        )
+
+        private fun parseDeviceInfo(data: ByteArray): ParsedDeviceInfo {
+            if (data.size < 16) return ParsedDeviceInfo(UsbCameraDeviceSummary("Sony", "Sony Camera", ""), emptySet())
             return try {
                 val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
                 buf.short // standardVersion
@@ -433,7 +563,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
                 buf.short // vendorExtensionVersion
                 skipPtpString(buf) // vendorExtensionDesc
                 buf.short // functionalMode
-                skipU16Array(buf) // operationsSupported
+                val ops = readU16Set(buf) // operationsSupported
                 skipU16Array(buf) // eventsSupported
                 skipU16Array(buf) // devicePropertiesSupported
                 skipU16Array(buf) // captureFormats
@@ -441,10 +571,20 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
                 val manufacturer = readPtpString(buf).ifBlank { "Sony" }
                 val model = readPtpString(buf).ifBlank { "Sony Camera" }
                 val version = readPtpString(buf)
-                UsbCameraDeviceSummary(manufacturer, model, version)
+                ParsedDeviceInfo(UsbCameraDeviceSummary(manufacturer, model, version), ops)
             } catch (_: Throwable) {
-                UsbCameraDeviceSummary("Sony", "Sony Camera", "")
+                ParsedDeviceInfo(UsbCameraDeviceSummary("Sony", "Sony Camera", ""), emptySet())
             }
+        }
+
+        private fun readU16Set(buf: ByteBuffer): Set<Int> {
+            if (buf.remaining() < 4) return emptySet()
+            val n = buf.int.coerceIn(0, buf.remaining() / 2)
+            val set = HashSet<Int>(n)
+            for (i in 0 until n) {
+                set.add(buf.short.toInt() and 0xFFFF)
+            }
+            return set
         }
 
         private fun skipU16Array(buf: ByteBuffer) {

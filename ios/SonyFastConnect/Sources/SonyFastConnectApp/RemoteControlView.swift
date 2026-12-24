@@ -10,6 +10,7 @@ private struct LiveViewOverlayFlags: Sendable {
     var thermalSaverMode: Bool
     var enableSharpnessMeter: Bool
     var focusROI: CGPoint
+    var rotationQuarterTurns: Int
 }
 
 /// Isolated focus-region sharpness display state (zero SwiftUI diff on main monitor controls).
@@ -67,9 +68,12 @@ struct RemoteControlView: View {
             maxFPS: 30,
             thermalSaverMode: false,
             enableSharpnessMeter: false,
-            focusROI: CGPoint(x: 0.5, y: 0.5)
+            focusROI: CGPoint(x: 0.5, y: 0.5),
+            rotationQuarterTurns: 0
         )
     )
+    @State private var vfRotationQuarterTurns: Int = 0
+    @State private var lastEffectiveQuarterTurns: Int = 0
     @State private var showHistogram: Bool = true
     @State private var showFocusPeaking: Bool = false
     @State private var showZebra: Bool = false
@@ -848,6 +852,20 @@ struct RemoteControlView: View {
                             activeColor: AppleTheme.cameraGold
                         ) {
                             cycleViewfinderZoom()
+                        }
+                        hudPill(
+                            vfRotationQuarterTurns == 0 ? "竖拍" : "\(vfRotationQuarterTurns * 90)°",
+                            active: vfRotationQuarterTurns != 0,
+                            activeColor: AppleTheme.cameraGold
+                        ) {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            vfRotationQuarterTurns = (vfRotationQuarterTurns + 1) % 4
+                            overlayFlagsLock.withLock { $0.rotationQuarterTurns = vfRotationQuarterTurns }
+                            resetViewfinderZoom()
+                            focusNormalizedPoint = nil
+                            statusText = vfRotationQuarterTurns == 0
+                                ? "取景方向：正常横屏"
+                                : "取景已顺时针旋转 \(vfRotationQuarterTurns * 90)°（触控对焦已自动映射）"
                         }
                         hudPill("人眼锁", active: isAFHeld, activeColor: .green) {
                             Task { await toggleAFHold() }
@@ -2037,7 +2055,15 @@ struct RemoteControlView: View {
         focusBoxColor = AppleTheme.cameraGold
         statusText = "触控对焦 / 人眼识别中..."
         do {
-            let result = try await client.touchFocus(normalizedX: nx, normalizedY: ny)
+            // Map display touch point back to the camera's landscape sensor coordinates when rotated.
+            let sensorPt: (Double, Double)
+            switch lastEffectiveQuarterTurns {
+            case 1:  sensorPt = (ny, 1.0 - nx)       // 90° CW
+            case 2:  sensorPt = (1.0 - nx, 1.0 - ny) // 180°
+            case 3:  sensorPt = (1.0 - ny, nx)       // 270° CW
+            default: sensorPt = (nx, ny)
+            }
+            let result = try await client.touchFocus(normalizedX: sensorPt.0, normalizedY: sensorPt.1)
             focusBoxColor = result.isFocused ? .green : .red
             if result == .tracking {
                 hasTouchTracking = true
@@ -2360,6 +2386,7 @@ struct RemoteControlView: View {
                 $0.thermalSaverMode = thermalSaverMode
                 $0.enableSharpnessMeter = showMFBar || isCameraInMF || vfZoomScale > 1.05
                 $0.focusROI = lastFocusPoint
+                $0.rotationQuarterTurns = vfRotationQuarterTurns
             }
             liveViewController.renderer.showFocusPeaking = showFocusPeaking
             liveViewController.renderer.showZebra = showZebra
@@ -2423,7 +2450,8 @@ struct RemoteControlView: View {
                         targetFPS: effectiveFPS,
                         outputBGRXForMetal: useMetal,
                         enableSharpnessMeter: flags.enableSharpnessMeter,
-                        focusROI: flags.focusROI
+                        focusROI: flags.focusROI,
+                        extraQuarterTurns: flags.rotationQuarterTurns
                     ) else { continue }
                     lastDecodedUptime = nowUptime
 
@@ -2440,6 +2468,9 @@ struct RemoteControlView: View {
                         guard self.liveViewSessionToken == token, self.isLiveViewRunning else { return }
                         if self.liveViewReconnectAttempts != 0 {
                             self.liveViewReconnectAttempts = 0
+                        }
+                        if self.lastEffectiveQuarterTurns != analysis.effectiveQuarterTurns {
+                            self.lastEffectiveQuarterTurns = analysis.effectiveQuarterTurns
                         }
                         controller.presentFrame(analysis)
                         if keepSharpnessHidden {
@@ -2666,18 +2697,45 @@ private struct LiveViewFocusOverlay: View {
     }
 
     private func boxSpec(in size: CGSize) -> (width: CGFloat, height: CGFloat, isTracking: Bool, isExpandedSpot: Bool) {
-        let isTracking = (focusAreaRaw & 0x0400) != 0
-        let base = focusAreaRaw & 0x03FF
+        // Real Sony 0xD22C FocusArea codes:
+        // 0x0001 Wide, 0x0002 Zone, 0x0003 Center,
+        // 0x0101 Spot S, 0x0102 Spot M, 0x0103 Spot L, 0x0104 Expanded Spot, 0x0105 Spot XS, 0x0106 Spot XL,
+        // 0x0201..0x0209 Tracking variants.
+        let isTracking = (focusAreaRaw & 0xFF00) == 0x0200
         let side = min(size.width, size.height)
-        switch base {
-        case 0x0101: return (size.width * 0.42, size.height * 0.36, isTracking, false)
-        case 0x0102: return (side * 0.36, side * 0.36, isTracking, false)
-        case 0x0103: return (side * 0.24, side * 0.24, isTracking, false)
-        case 0x0104: return (side * 0.14, side * 0.14, isTracking, false)
-        case 0x0105: return (side * 0.22, side * 0.22, isTracking, false)
-        case 0x0106: return (side * 0.32, side * 0.32, isTracking, false)
-        case 0x0107: return (side * 0.17, side * 0.17, isTracking, true)
-        default:     return (side * 0.22, side * 0.22, isTracking, false)
+        let invZoom = 1.0 / max(1.0, vfZoomScale)
+        let clampSide: (CGFloat) -> CGFloat = { max(14, $0 * invZoom) }
+
+        switch focusAreaRaw {
+        case 0x0001, 0x0201: // 广域 Wide
+            return (max(24, size.width * 0.44 * invZoom), max(24, size.height * 0.34 * invZoom), isTracking, false)
+        case 0x0002, 0x0202: // 区 Zone
+            let s = clampSide(side * 0.28)
+            return (s, s, isTracking, false)
+        case 0x0003, 0x0203: // 中间固定 Center
+            let s = clampSide(side * 0.14)
+            return (s, s, isTracking, false)
+        case 0x0105, 0x0208: // 点:XS
+            let s = clampSide(side * 0.042)
+            return (s, s, isTracking, false)
+        case 0x0101, 0x0204: // 点:S
+            let s = clampSide(side * 0.062)
+            return (s, s, isTracking, false)
+        case 0x0102, 0x0205: // 点:M
+            let s = clampSide(side * 0.105)
+            return (s, s, isTracking, false)
+        case 0x0103, 0x0206: // 点:L
+            let s = clampSide(side * 0.165)
+            return (s, s, isTracking, false)
+        case 0x0106, 0x0209: // 点:XL
+            let s = clampSide(side * 0.23)
+            return (s, s, isTracking, false)
+        case 0x0104, 0x0207: // 扩展点 Expanded Spot
+            let s = clampSide(side * 0.075)
+            return (s, s, isTracking, true)
+        default:
+            let s = clampSide(side * 0.105)
+            return (s, s, isTracking, false)
         }
     }
 }

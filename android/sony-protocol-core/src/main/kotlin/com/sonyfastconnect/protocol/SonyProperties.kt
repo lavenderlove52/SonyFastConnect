@@ -173,10 +173,20 @@ data class SonyDeviceProperty(
         }
 
         /**
-         * Parses Sony 0x9209 extended property list payload (verified on A7M5 & α6400).
-         * Correctly handles dual `settable[]` + `readable[]` enum arrays and PTP `0x4000` array types.
+         * Parses Sony 0x9209 extended property list payload (verified on A7M5 `0x12C` & α6400 `0xC8`).
+         * - Protocol `0x12C` (BIONZ XR / A7M5): `formFlag == 0x02` has TWO consecutive UInt16-prefixed arrays
+         *   (`settableValues[]` + `readableValues[]`).
+         * - Protocol `0xC8` (BIONZ X / α6400): `formFlag == 0x02` has ONLY ONE UInt16-prefixed array (`values[]`).
+         * Automatically falls back to the alternate layout if the primary parse aborts early.
          */
-        fun parseAllFrom9209(data: ByteArray): Map<Int, SonyDeviceProperty> {
+        fun parseAllFrom9209(data: ByteArray, dualEnumArrays: Boolean = true): Map<Int, SonyDeviceProperty> {
+            val primary = parseAllFrom9209WithLayout(data, dualEnumArrays)
+            if (primary.size >= 8) return primary
+            val fallback = parseAllFrom9209WithLayout(data, !dualEnumArrays)
+            return if (fallback.size > primary.size) fallback else primary
+        }
+
+        private fun parseAllFrom9209WithLayout(data: ByteArray, dualEnumArrays: Boolean): Map<Int, SonyDeviceProperty> {
             if (data.size < 8) return emptyMap()
             val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
             val rawCount = buf.long
@@ -212,8 +222,6 @@ data class SonyDeviceProperty(
                         }
                     }
                     0x02 -> {
-                        // Sony 0x9209 enum form contains TWO consecutive UInt16-prefixed arrays:
-                        // 1) settableValues[], 2) readableValues[]
                         if (buf.remaining() < 2) break
                         val setCount = buf.short.toInt() and 0xFFFF
                         var ok = true
@@ -223,7 +231,7 @@ data class SonyDeviceProperty(
                             settable.add(v)
                         }
                         if (!ok) break
-                        if (buf.remaining() >= 2) {
+                        if (dualEnumArrays && buf.remaining() >= 2) {
                             val readCount = buf.short.toInt() and 0xFFFF
                             for (j in 0 until readCount) {
                                 if (readTypedValue(buf, dataType) == null) { ok = false; break }

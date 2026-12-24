@@ -14,6 +14,7 @@ struct LiveViewAnalysis: Sendable {
     let width: Int
     let height: Int
     let bytesPerRow: Int
+    let effectiveQuarterTurns: Int // 0=0°, 1=90° CW, 2=180°, 3=270° CW
     let histogramBins: [Float]? // 64 normalized luminance bins (0...1), nil when skipped
     let sharpnessScore: Float?  // 0...100 focus-region edge sharpness score
 
@@ -42,7 +43,8 @@ final class LiveViewProcessor {
         targetFPS: Int = 30,
         outputBGRXForMetal: Bool = true,
         enableSharpnessMeter: Bool = false,
-        focusROI: CGPoint = CGPoint(x: 0.5, y: 0.5)
+        focusROI: CGPoint = CGPoint(x: 0.5, y: 0.5),
+        extraQuarterTurns: Int = 0
     ) -> LiveViewAnalysis? {
         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(jpegData as CFData, sourceOpts as CFDictionary) else {
@@ -54,16 +56,33 @@ final class LiveViewProcessor {
             return nil
         }
 
-        let width = cgImage.width
-        let height = cgImage.height
-        guard width > 0, height > 0 else { return nil }
+        let srcWidth = cgImage.width
+        let srcHeight = cgImage.height
+        guard srcWidth > 0, srcHeight > 0 else { return nil }
+
+        // Respect EXIF Orientation if the camera tags vertical LiveView frames, plus any manual 90° rotation.
+        var exifTurns = 0
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let orientRaw = props[kCGImagePropertyOrientation] as? UInt32 {
+            switch orientRaw {
+            case 6: exifTurns = 1 // 90° CW
+            case 3: exifTurns = 2 // 180°
+            case 8: exifTurns = 3 // 270° CW (90° CCW)
+            default: exifTurns = 0
+            }
+        }
+        let totalTurns = ((exifTurns + extraQuarterTurns) % 4 + 4) % 4
+        let width = (totalTurns == 1 || totalTurns == 3) ? srcHeight : srcWidth
+        let height = (totalTurns == 1 || totalTurns == 3) ? srcWidth : srcHeight
 
         frameCounter &+= 1
 
         var bgrxData: Data?
+        var rotatedFallback: CGImage? = outputBGRXForMetal ? nil : cgImage
         let bytesPerRow = width * 4
-        if outputBGRXForMetal {
+        if outputBGRXForMetal || totalTurns != 0 {
             var data = Data(count: height * bytesPerRow)
+            var renderedCG: CGImage?
             let ok: Bool = data.withUnsafeMutableBytes { rawBuf in
                 guard let base = rawBuf.baseAddress else { return false }
                 let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
@@ -78,11 +97,31 @@ final class LiveViewProcessor {
                 ) else {
                     return false
                 }
-                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+                switch totalTurns {
+                case 1: // 90° CW
+                    ctx.translateBy(x: 0, y: CGFloat(height))
+                    ctx.rotate(by: -.pi / 2)
+                case 2: // 180°
+                    ctx.translateBy(x: CGFloat(width), y: CGFloat(height))
+                    ctx.rotate(by: .pi)
+                case 3: // 270° CW (90° CCW)
+                    ctx.translateBy(x: CGFloat(width), y: 0)
+                    ctx.rotate(by: .pi / 2)
+                default:
+                    break
+                }
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcWidth, height: srcHeight))
+                if !outputBGRXForMetal {
+                    renderedCG = ctx.makeImage()
+                }
                 return true
             }
             guard ok else { return nil }
-            bgrxData = data
+            if outputBGRXForMetal {
+                bgrxData = data
+            } else if let renderedCG {
+                rotatedFallback = renderedCG
+            }
         }
 
         var histOut: [Float]? = nil
@@ -102,10 +141,11 @@ final class LiveViewProcessor {
 
         return LiveViewAnalysis(
             bgrxData: bgrxData,
-            fallbackCGImage: outputBGRXForMetal ? nil : cgImage,
+            fallbackCGImage: rotatedFallback,
             width: width,
             height: height,
             bytesPerRow: bytesPerRow,
+            effectiveQuarterTurns: totalTurns,
             histogramBins: histOut,
             sharpnessScore: sharpnessOut
         )

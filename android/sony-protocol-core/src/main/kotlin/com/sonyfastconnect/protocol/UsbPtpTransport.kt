@@ -39,6 +39,7 @@ class UsbPtpChannel(private val transport: UsbBulkTransport) {
     private var nextTransactionId: Int = 1
     private var leftover: ByteArray = ByteArray(0)
     private var leftoverOffset: Int = 0
+    private val readScratch: ByteArray = ByteArray(maxOf(16 * 1024, transport.maxPacketSizeIn * 16))
 
     fun execute(
         opCode: Int,
@@ -118,8 +119,7 @@ class UsbPtpChannel(private val transport: UsbBulkTransport) {
     )
 
     private fun readContainer(timeoutMs: Int): RawContainer {
-        val readBufSize = maxOf(16 * 1024, transport.maxPacketSizeIn * 16)
-        val chunk = ByteArray(readBufSize)
+        val chunk = readScratch
 
         // Assemble first packet (either from leftover bytes or Bulk-In, skipping Bulk-In ZLPs).
         val firstBuf: ByteArray
