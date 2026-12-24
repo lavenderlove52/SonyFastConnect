@@ -245,8 +245,15 @@ class MonitorViewModel : ViewModel() {
         }
     }
 
+    fun reportStatus(message: String) {
+        _uiState.update { it.copy(statusText = message) }
+    }
+
     fun connectUsbDevice(usbManager: UsbManager, device: UsbDevice) {
-        if (_uiState.value.isConnecting) return
+        if (_uiState.value.isConnecting) {
+            _uiState.update { it.copy(statusText = "正在连接中，请稍候...") }
+            return
+        }
         viewModelScope.launch {
             disconnectInternal(force = false)
             _uiState.update {
@@ -255,10 +262,14 @@ class MonitorViewModel : ViewModel() {
                     statusText = "正在通过 USB-PTP 连接 ${device.productName ?: "Sony 相机"}..."
                 )
             }
+            var openedTransport: AndroidUsbBulkTransport? = null
             try {
                 val transport = AndroidUsbBulkTransport.open(usbManager, device)
+                openedTransport = transport
                 val newSession = SonyUsbCameraSession(transport)
-                val summary = newSession.connect()
+                val summary = kotlinx.coroutines.withTimeout(10_000L) {
+                    newSession.connect()
+                }
                 session = newSession
                 _uiState.update {
                     it.copy(
@@ -267,18 +278,25 @@ class MonitorViewModel : ViewModel() {
                         isConnecting = false,
                         connectedDeviceId = device.deviceId,
                         deviceSummary = summary,
-                        statusText = "已连接 ${summary.model}（USB 有线）"
+                        statusText = if (newSession.isMtpOnlyMode) {
+                            "已连接 ${summary.model}（USB MTP 相册模式）"
+                        } else {
+                            "已连接 ${summary.model}（USB 有线）"
+                        }
                     )
                 }
-                startLiveViewLoop()
-                startPropertyPollLoop()
+                if (!newSession.isMtpOnlyMode) {
+                    startLiveViewLoop()
+                    startPropertyPollLoop()
+                }
             } catch (e: Throwable) {
+                runCatching { openedTransport?.close() }
                 _uiState.update {
                     it.copy(
                         isConnected = false,
                         isConnecting = false,
                         connectedDeviceId = null,
-                        statusText = "USB 连接失败：${e.message ?: "未知错误"}"
+                        statusText = "USB 连接失败：${e.message ?: e.javaClass.simpleName}"
                     )
                 }
             }

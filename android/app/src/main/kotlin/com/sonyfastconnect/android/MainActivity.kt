@@ -79,8 +79,15 @@ class MainActivity : ComponentActivity() {
                 ACTION_USB_PERMISSION -> {
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                     val device = intent.usbDeviceExtra()
+                        ?: usbManager.deviceList.values.firstOrNull {
+                            it.vendorId == AndroidUsbBulkTransport.SONY_VENDOR_ID && usbManager.hasPermission(it)
+                        }
                     if (granted && device != null) {
                         viewModel.connectUsbDevice(usbManager, device)
+                    } else if (!granted) {
+                        viewModel.reportStatus("未授予 USB 权限，请重新点击连接并在系统弹窗点「确定」")
+                    } else {
+                        viewModel.reportStatus("USB 权限回调未找到相机，请重新点击连接")
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
@@ -112,7 +119,9 @@ class MainActivity : ComponentActivity() {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
-        ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // RECEIVER_EXPORTED is required on Android 13–15 (especially HyperOS/ColorOS/OriginOS)
+        // so system-sent USB permission & attach/detach broadcasts are not silently dropped.
+        ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
 
         setContent {
             var selectedTab by remember { mutableIntStateOf(0) }
@@ -214,9 +223,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun scanAndConnectSonyUsb() {
-        val sonyDevice = usbManager.deviceList.values.firstOrNull {
+        val devices = usbManager.deviceList.values
+        val sonyDevice = devices.firstOrNull {
             it.vendorId == AndroidUsbBulkTransport.SONY_VENDOR_ID
-        } ?: return
+        }
+        if (sonyDevice == null) {
+            if (devices.isEmpty()) {
+                viewModel.reportStatus("未检测到 USB 设备：请确认手机已开启 OTG、数据线支持传输且相机已开机")
+            } else {
+                val vids = devices.joinToString(", ") { "0x${it.vendorId.toString(16)}" }
+                viewModel.reportStatus("检测到 ${devices.size} 个 USB 设备（$vids），未发现 Sony 相机，请确认相机 USB 模式为「电脑遥控」")
+            }
+            return
+        }
         requestOrConnect(sonyDevice)
     }
 
@@ -224,6 +243,7 @@ class MainActivity : ComponentActivity() {
         if (usbManager.hasPermission(device)) {
             viewModel.connectUsbDevice(usbManager, device)
         } else {
+            viewModel.reportStatus("已发现 ${device.productName ?: "Sony 相机"}，请在弹窗中授予 USB 权限...")
             val baseFlags = PendingIntent.FLAG_UPDATE_CURRENT
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 baseFlags or PendingIntent.FLAG_MUTABLE
