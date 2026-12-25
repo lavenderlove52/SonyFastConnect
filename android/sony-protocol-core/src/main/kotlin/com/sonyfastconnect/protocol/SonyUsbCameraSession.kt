@@ -151,7 +151,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             }
 
             // Give α6400 / BIONZ X time to finish entering PC Remote LiveView state after SDIOConnect(3)
-            delay(350)
+            delay(500)
 
             deviceSummary = summary
             isConnected = true

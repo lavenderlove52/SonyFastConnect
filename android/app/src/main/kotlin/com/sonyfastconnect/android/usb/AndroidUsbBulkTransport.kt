@@ -50,14 +50,17 @@ class AndroidUsbBulkTransport private constructor(
     }
 
     override fun recoverPipe() {
-        // Use ISO 15740 USB Still Image Class Device Reset (bmRequestType=0x21, bRequest=0x66)
-        // instead of raw CLEAR_FEATURE or SET_INTERFACE, then gently drain any stale Bulk-In bytes.
+        // Standard USB CLEAR_FEATURE(ENDPOINT_HALT) on Bulk-Out & Bulk-In (verified required on α6400)
         runCatching {
-            connection.controlTransfer(0x21, 0x66, 0, usbInterface.id, null, 0, 500)
+            connection.controlTransfer(0x02, 0x01, 0, endpointOut.address, null, 0, 500)
         }
+        runCatching {
+            connection.controlTransfer(0x02, 0x01, 0, endpointIn.address, null, 0, 500)
+        }
+        // Drain any stale Bulk-In bytes left from an aborted container
         val drain = ByteArray(16 * 1024)
         for (i in 0 until 4) {
-            val n = runCatching { connection.bulkTransfer(endpointIn, drain, drain.size, 60) }.getOrDefault(-1)
+            val n = runCatching { connection.bulkTransfer(endpointIn, drain, drain.size, 80) }.getOrDefault(-1)
             if (n <= 0) break
         }
     }
