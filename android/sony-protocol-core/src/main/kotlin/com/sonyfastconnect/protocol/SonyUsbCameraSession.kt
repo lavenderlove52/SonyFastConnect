@@ -91,21 +91,20 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             isMtpOnlyMode = false
             pendingCaptureInRam = false
 
-            // 1. Open PTP Session 1. Retry once after kernel setInterface if Bulk-Out was momentarily busy;
-            // if the camera still holds an orphaned session, cleanly close and reopen it.
-            var openResp = try {
+            // 1. Open PTP Session 1.
+            // IMPORTANT for Sony α6400: NEVER send CLOSE_SESSION (0x1003) on disconnect or reconnect!
+            // After receiving CLOSE_SESSION, α6400 shuts down its USB Bulk-Out PTP listener until
+            // the cable is physically replugged or the camera is power-cycled (causing bulkWrite -1).
+            // Accepting SESSION_ALREADY_OPEN (0x201E) lets the app reconnect cleanly without replugging.
+            val openResp = try {
                 channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
             } catch (_: UsbPtpException) {
                 delay(250)
                 runCatching { transport.recoverPipe() }
                 channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 3000)
             }
-            if (openResp.code == PtpResponseCode.SESSION_ALREADY_OPEN) {
-                runCatching { channel.execute(PtpOpCode.CLOSE_SESSION, timeoutMs = 1500) }
-                delay(180)
-                openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
-            }
-            if (openResp.code != PtpResponseCode.OK && openResp.code != PtpResponseCode.SESSION_ALREADY_OPEN) {
+            val alreadyOpen = (openResp.code == PtpResponseCode.SESSION_ALREADY_OPEN)
+            if (openResp.code != PtpResponseCode.OK && !alreadyOpen) {
                 throw UsbPtpException("OpenSession failed: 0x${openResp.code.toString(16)}", openResp.code)
             }
 
@@ -147,7 +146,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             }
 
             val connect3 = channel.execute(PtpOpCode.SONY_SDIO_CONNECT, intArrayOf(3, 0, 0))
-            if (connect3.code != PtpResponseCode.OK) {
+            if (connect3.code != PtpResponseCode.OK && !alreadyOpen) {
                 throw UsbPtpException("Sony SDIOConnect(3) failed: 0x${connect3.code.toString(16)}", connect3.code)
             }
 
@@ -505,8 +504,9 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
         isConnected = false
         try {
             commandMutex.withLock {
-                runCatching { channel.execute(PtpOpCode.CLOSE_SESSION, timeoutMs = 1200) }
-                delay(100)
+                // Do NOT send CLOSE_SESSION (0x1003): on Sony α6400, CLOSE_SESSION shuts down the
+                // camera's USB PTP listener until the cable is replugged or the camera is restarted.
+                // Simply releasing the USB interface allows instant reconnect via SESSION_ALREADY_OPEN.
                 transport.close()
             }
         } catch (_: Throwable) {

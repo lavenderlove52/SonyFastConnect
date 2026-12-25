@@ -80,9 +80,6 @@ class AndroidUsbBulkTransport private constructor(
                 throw UsbPtpException("无法占用相机 USB 接口（可能被其他 App 占用）")
             }
 
-            // Kernel-managed setInterface cleanly resets endpoint state & DATA0/DATA1 toggles on both sides.
-            runCatching { conn.setInterface(iface) }
-
             return AndroidUsbBulkTransport(conn, iface, epIn, epOut)
         }
 
