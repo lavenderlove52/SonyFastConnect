@@ -50,10 +50,9 @@ class AndroidUsbBulkTransport private constructor(
     }
 
     override fun recoverPipe() {
-        // NOTE: Do NOT send raw userspace CLEAR_FEATURE(ENDPOINT_HALT) via controlTransfer(0x02, 0x01)!
-        // On Android's Linux xHCI driver, userspace CLEAR_FEATURE resets the camera's DATA0/DATA1 toggle
-        // without resetting the host controller's toggle, permanently desyncing Bulk-In/Out until replug.
-        // Instead, only drain any stale Bulk-In bytes left from an aborted container.
+        // Use kernel-managed setInterface (USBDEVFS_SETINTERFACE) to reset BOTH host & camera
+        // DATA0/DATA1 toggles in lockstep, then drain any stale Bulk-In bytes.
+        runCatching { connection.setInterface(usbInterface) }
         val drain = ByteArray(16 * 1024)
         for (i in 0 until 4) {
             val n = runCatching { connection.bulkTransfer(endpointIn, drain, drain.size, 60) }.getOrDefault(-1)
@@ -81,12 +80,25 @@ class AndroidUsbBulkTransport private constructor(
                 throw UsbPtpException("无法占用相机 USB 接口（可能被其他 App 占用）")
             }
 
+            // Kernel-managed setInterface cleanly resets endpoint state & DATA0/DATA1 toggles on both sides.
+            runCatching { conn.setInterface(iface) }
+
             return AndroidUsbBulkTransport(conn, iface, epIn, epOut)
         }
 
         private fun findPtpEndpoints(device: UsbDevice): Triple<UsbInterface, UsbEndpoint, UsbEndpoint>? {
-            // Prefer standard Still Image Capture class (6), fallback to any interface with Bulk-In + Bulk-Out.
-            val ordered = (0 until device.interfaceCount).map { device.getInterface(it) }
+            val allIfaces = (0 until device.interfaceCount).map { device.getInterface(it) }
+            // Reject Mass Storage (class 8) explicitly with a clear Chinese guide instead of failing with bulkWrite -1.
+            if (allIfaces.isNotEmpty() &&
+                allIfaces.none { it.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE } &&
+                allIfaces.all { it.interfaceClass == UsbConstants.USB_CLASS_MASS_STORAGE }
+            ) {
+                throw UsbPtpException("相机当前处于「海量存储器」模式，请在相机菜单将「USB 连接」切为「电脑遥控」（遥控）或「MTP」（导图）")
+            }
+
+            // Prefer standard Still Image Capture class (6), fallback to any non-mass-storage interface with Bulk-In + Bulk-Out.
+            val ordered = allIfaces
+                .filter { it.interfaceClass != UsbConstants.USB_CLASS_MASS_STORAGE }
                 .sortedByDescending { it.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE }
 
             for (iface in ordered) {

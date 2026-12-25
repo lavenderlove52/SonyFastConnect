@@ -91,9 +91,15 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             isMtpOnlyMode = false
             pendingCaptureInRam = false
 
-            // 1. Open PTP Session 1. If the camera still holds an orphaned session from a prior
-            // ungraceful exit, cleanly close and reopen it so SDIOConnect(1/2/3) won't fail.
-            var openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
+            // 1. Open PTP Session 1. Retry once after kernel setInterface if Bulk-Out was momentarily busy;
+            // if the camera still holds an orphaned session, cleanly close and reopen it.
+            var openResp = try {
+                channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
+            } catch (_: UsbPtpException) {
+                delay(250)
+                runCatching { transport.recoverPipe() }
+                channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 3000)
+            }
             if (openResp.code == PtpResponseCode.SESSION_ALREADY_OPEN) {
                 runCatching { channel.execute(PtpOpCode.CLOSE_SESSION, timeoutMs = 1500) }
                 delay(180)
