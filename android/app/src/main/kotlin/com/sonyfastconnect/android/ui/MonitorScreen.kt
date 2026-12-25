@@ -45,7 +45,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +65,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -655,84 +659,100 @@ private fun TopStatusBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = state.deviceSummary?.model ?: "未连接",
             color = Color.White,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
         )
-        Spacer(Modifier.width(8.dp))
         val batt = state.properties[SonyPropertyCode.BATTERY_LEVEL]?.currentInt
         if (batt != null && batt in 0..100) {
+            Spacer(Modifier.width(5.dp))
             Text(
-                text = "电量 $batt%",
+                text = "$batt%",
                 color = if (batt > 20) Color.White.copy(alpha = 0.8f) else Color.Red,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false
             )
         }
         Spacer(Modifier.weight(1f))
         Text(
-            text = "一键偏好",
+            text = "偏好",
             color = Color.Black,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(10.dp))
                 .background(CameraGold)
                 .clickable(onClick = onOpenPresets)
-                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .padding(horizontal = 7.dp, vertical = 4.dp)
         )
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(5.dp))
         Text(
             text = "速查",
             color = CameraGold,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(10.dp))
                 .background(ChipBg)
                 .clickable(onClick = onOpenTips)
-                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .padding(horizontal = 7.dp, vertical = 4.dp)
         )
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(5.dp))
         if (state.isConnected) {
             Text(
-                text = "${state.fps}/${state.maxFps} fps",
+                text = "${state.fps}fps",
                 color = CameraGold,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(ChipBg)
                     .clickable(onClick = onCycleFps)
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(5.dp))
             Text(
                 text = "断开",
-                color = Color.White.copy(alpha = 0.8f),
-                fontSize = 12.sp,
+                color = Color(0xFFFF8A80),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(ChipBg)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0x33E53935))
                     .clickable(onClick = onDisconnect)
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             )
         } else {
             Text(
                 text = "连接 USB",
                 color = Color.Black,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(Color.White)
                     .clickable(onClick = onScanUsb)
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             )
         }
     }
@@ -811,7 +831,7 @@ private fun BottomControlDeck(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceEvenly
         ) {
-            MfStepButton(label = "MF -", enabled = state.isConnected) { onStepMf(-3) }
+            MfStepButton(label = "MF -", enabled = state.isConnected, step = -6, onStep = onStepMf)
 
             Box(
                 contentAlignment = Alignment.Center,
@@ -837,21 +857,58 @@ private fun BottomControlDeck(
                     .clickable(enabled = state.isConnected && !state.isBusyAction, onClick = onToggleRec)
             ) {}
 
-            MfStepButton(label = "MF +", enabled = state.isConnected) { onStepMf(3) }
+            MfStepButton(label = "MF +", enabled = state.isConnected, step = 6, onStep = onStepMf)
         }
     }
 }
 
 @Composable
-private fun MfStepButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun MfStepButton(
+    label: String,
+    enabled: Boolean,
+    step: Int,
+    onStep: (Int) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var isPressed by remember { mutableStateOf(false) }
+
     Surface(
-        color = ChipBg,
+        color = if (isPressed) CameraGold else ChipBg,
         shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.clickable(enabled = enabled, onClick = onClick)
+        modifier = Modifier.pointerInput(enabled, step) {
+            if (!enabled) return@pointerInput
+            detectTapGestures(
+                onPress = {
+                    isPressed = true
+                    // First pulse wakes up α6400's MF distance bar; second pulse moves focus visibly on tap,
+                    // and holding continues driving the lens motor smoothly every 90ms until released.
+                    val driveJob = scope.launch {
+                        onStep(step)
+                        delay(80)
+                        onStep(step)
+                        delay(140)
+                        while (true) {
+                            onStep(step)
+                            delay(90)
+                        }
+                    }
+                    try {
+                        tryAwaitRelease()
+                    } finally {
+                        driveJob.cancel()
+                        isPressed = false
+                    }
+                }
+            )
+        }
     ) {
         Text(
             text = label,
-            color = if (enabled) Color.White else Color.White.copy(alpha = 0.35f),
+            color = when {
+                !enabled -> Color.White.copy(alpha = 0.35f)
+                isPressed -> Color.Black
+                else -> Color.White
+            },
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)

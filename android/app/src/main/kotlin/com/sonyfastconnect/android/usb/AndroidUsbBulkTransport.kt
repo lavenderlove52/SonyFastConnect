@@ -50,17 +50,13 @@ class AndroidUsbBulkTransport private constructor(
     }
 
     override fun recoverPipe() {
-        // Standard USB CLEAR_FEATURE(ENDPOINT_HALT) on Bulk-Out & Bulk-In
-        runCatching {
-            connection.controlTransfer(0x02, 0x01, 0, endpointOut.address, null, 0, 500)
-        }
-        runCatching {
-            connection.controlTransfer(0x02, 0x01, 0, endpointIn.address, null, 0, 500)
-        }
-        // Drain any stale Bulk-In bytes left from an aborted container
+        // NOTE: Do NOT send raw userspace CLEAR_FEATURE(ENDPOINT_HALT) via controlTransfer(0x02, 0x01)!
+        // On Android's Linux xHCI driver, userspace CLEAR_FEATURE resets the camera's DATA0/DATA1 toggle
+        // without resetting the host controller's toggle, permanently desyncing Bulk-In/Out until replug.
+        // Instead, only drain any stale Bulk-In bytes left from an aborted container.
         val drain = ByteArray(16 * 1024)
         for (i in 0 until 4) {
-            val n = runCatching { connection.bulkTransfer(endpointIn, drain, drain.size, 80) }.getOrDefault(-1)
+            val n = runCatching { connection.bulkTransfer(endpointIn, drain, drain.size, 60) }.getOrDefault(-1)
             if (n <= 0) break
         }
     }

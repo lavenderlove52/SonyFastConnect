@@ -91,16 +91,12 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             isMtpOnlyMode = false
             pendingCaptureInRam = false
 
-            // Flush any stale Bulk-In bytes / halted endpoints left from a previous app exit.
-            runCatching { transport.recoverPipe() }
-
             // 1. Open PTP Session 1. If the camera still holds an orphaned session from a prior
             // ungraceful exit, cleanly close and reopen it so SDIOConnect(1/2/3) won't fail.
             var openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
             if (openResp.code == PtpResponseCode.SESSION_ALREADY_OPEN) {
                 runCatching { channel.execute(PtpOpCode.CLOSE_SESSION, timeoutMs = 1500) }
                 delay(180)
-                runCatching { transport.recoverPipe() }
                 openResp = channel.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
             }
             if (openResp.code != PtpResponseCode.OK && openResp.code != PtpResponseCode.SESSION_ALREADY_OPEN) {
@@ -130,6 +126,10 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             // α6400 / older BIONZ X bodies natively use protocol 0xC8 (200); newer BIONZ XR (A7M5/A7IV) use 0x12C (300).
             val isLegacyBionzX = listOf("6400", "6100", "6600", "6500", "6300", "6000", "7M3", "7RM3", "7M2", "7RM2")
                 .any { summary.model.contains(it, ignoreCase = true) }
+            if (isLegacyBionzX) {
+                // α6400 / BIONZ X in PC Remote mode does not expose SD card gallery handles; use MTP mode for gallery.
+                supportsMediaListing = false
+            }
             val primaryVer = if (isLegacyBionzX) 0x000000C8 else 0x0000012C
             val fallbackVer = if (isLegacyBionzX) 0x0000012C else 0x000000C8
             val extResp = channel.execute(PtpOpCode.SONY_SDIO_GET_EXT_DEV_INFO, intArrayOf(primaryVer))
@@ -290,8 +290,12 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     suspend fun toggleMovieRecord() = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
         if (pendingCaptureInRam) {
-            runCatching { drainPendingCaptures(maxObjects = 3) }
+            val drained = runCatching { drainPendingCaptures(maxObjects = 3) }.getOrDefault(0)
             pendingCaptureInRam = false
+            if (drained > 0) {
+                // Give α6400 a brief moment to exit PC Remote still-transfer state before starting REC.
+                delay(300)
+            }
         }
         sendControlU16(SonyControlCode.MOVIE_RECORD, 2)
         try {
@@ -304,29 +308,20 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     }
 
     /**
-     * Steps manual focus (`step` in -7..+7, negative = near, positive = far) via `0xD2D1`.
-     * Tries `0x9207` (SDIO Control Device) first and falls back to `0x9205` (SetExtDeviceProp)
-     * for α6400 / BIONZ X firmware that exposes `0xD2D1` as an extended device property.
+     * Steps manual focus (`step` in -7..+7, negative = near, positive = far) via `0x9207` (`0xD2D1`).
      */
     suspend fun stepManualFocus(step: Int) = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
         val clamped = step.coerceIn(-7, 7).toShort()
         val payload = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(clamped).array()
         commandMutex.withLock {
-            var resp = channel.execute(
+            val resp = channel.execute(
                 opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
                 parameters = intArrayOf(SonyControlCode.MANUAL_FOCUS_STEP),
                 dataOut = payload
             )
             if (resp.code != PtpResponseCode.OK) {
-                resp = channel.execute(
-                    opCode = PtpOpCode.SONY_SET_EXT_DEVICE_PROP,
-                    parameters = intArrayOf(SonyControlCode.MANUAL_FOCUS_STEP),
-                    dataOut = payload
-                )
-            }
-            if (resp.code != PtpResponseCode.OK) {
-                throw UsbPtpException("MF 调焦失败 (0x${resp.code.toString(16)})，请确认相机处于 MF 模式", resp.code)
+                throw UsbPtpException("MF 调焦被相机拒绝 (0x${resp.code.toString(16)})，请确认相机在 MF 模式且镜头支持电控对焦", resp.code)
             }
         }
     }
@@ -392,7 +387,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             throw UsbPtpException("当前相机在 USB「电脑遥控」模式下不开放 SD 卡相册；如需有线读卡导图，请把相机「USB 连接」切为「MTP」后重新连接")
         }
         val allHandles = commandMutex.withLock {
-            val storageResp = channel.execute(PtpOpCode.GET_STORAGE_IDS, timeoutMs = 4000)
+            val storageResp = channel.execute(PtpOpCode.GET_STORAGE_IDS, timeoutMs = 8000)
             val storageIds = if (storageResp.code == PtpResponseCode.OK) {
                 parseU32Array(storageResp.data).filter { it != 0 }
             } else {
@@ -404,7 +399,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
                 val handlesResp = channel.execute(
                     PtpOpCode.GET_OBJECT_HANDLES,
                     intArrayOf(sid, 0, 0),
-                    timeoutMs = 5000
+                    timeoutMs = 20_000
                 )
                 if (handlesResp.code == PtpResponseCode.OK) {
                     val handles = parseU32Array(handlesResp.data)
@@ -504,7 +499,8 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
         isConnected = false
         try {
             commandMutex.withLock {
-                runCatching { channel.execute(PtpOpCode.CLOSE_SESSION, timeoutMs = 500) }
+                runCatching { channel.execute(PtpOpCode.CLOSE_SESSION, timeoutMs = 1200) }
+                delay(100)
                 transport.close()
             }
         } catch (_: Throwable) {

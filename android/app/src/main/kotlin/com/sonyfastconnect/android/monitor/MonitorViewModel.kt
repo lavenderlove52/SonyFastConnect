@@ -63,6 +63,8 @@ class MonitorViewModel : ViewModel() {
     private var propertyPollJob: Job? = null
     private var recordingTimerJob: Job? = null
     private var focusFadeJob: Job? = null
+    @Volatile
+    private var lastPropertyWriteMs: Long = 0L
     private var lutStore: AndroidLutLibraryStore? = null
     private var presetStore: AndroidPresetStore? = null
 
@@ -544,12 +546,27 @@ class MonitorViewModel : ViewModel() {
             return
         }
         val activeSession = session ?: return
+        lastPropertyWriteMs = SystemClock.elapsedRealtime()
+        // Optimistic update so the selected chip responds immediately on the first tap.
+        _uiState.update { cur ->
+            val next = cur.properties.toMutableMap()
+            next[code] = prop.copy(currentInt = newValue)
+            cur.copy(properties = next)
+        }
         viewModelScope.launch {
             try {
                 activeSession.setProperty(prop, newValue)
+                delay(180)
                 refreshProperties()
+                // α6400 occasionally drops a property write if it collided with LiveView/AF settle; retry once.
+                if (_uiState.value.properties[code]?.currentInt != newValue) {
+                    activeSession.setProperty(prop, newValue)
+                    delay(180)
+                    refreshProperties()
+                }
             } catch (e: Throwable) {
                 _uiState.update { it.copy(statusText = "设置参数失败：${e.message}") }
+                refreshProperties()
             }
         }
     }
@@ -588,12 +605,29 @@ class MonitorViewModel : ViewModel() {
         }
         val activeSession = session ?: return
         if (_uiState.value.isBusyAction) return
+        val wasRecording = _uiState.value.isRecording
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusyAction = true) }
+            _uiState.update {
+                it.copy(
+                    isBusyAction = true,
+                    statusText = if (wasRecording) "正在停止录影..." else "正在启动录影..."
+                )
+            }
             try {
                 activeSession.toggleMovieRecord()
-                delay(200)
+                delay(350)
                 refreshProperties()
+                val nowRecording = _uiState.value.isRecording
+                _uiState.update {
+                    it.copy(
+                        statusText = when {
+                            nowRecording && !wasRecording -> "已开始录影"
+                            !nowRecording && wasRecording -> "已停止录影"
+                            !nowRecording -> "相机未启动录影：请确认拨盘在视频档（或菜单「MOVIE 按钮」设为「始终」）"
+                            else -> "录影指令已发送"
+                        }
+                    )
+                }
             } catch (e: Throwable) {
                 _uiState.update { it.copy(statusText = "录影切换失败：${e.message}") }
             } finally {
@@ -835,6 +869,7 @@ class MonitorViewModel : ViewModel() {
         propertyPollJob = viewModelScope.launch(Dispatchers.IO) {
             while (isActive && !pausedForBackground) {
                 delay(3000)
+                if (SystemClock.elapsedRealtime() - lastPropertyWriteMs < 1500L) continue
                 refreshProperties()
             }
         }
