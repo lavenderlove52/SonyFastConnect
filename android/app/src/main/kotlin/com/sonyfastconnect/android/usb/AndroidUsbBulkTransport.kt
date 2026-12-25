@@ -50,9 +50,11 @@ class AndroidUsbBulkTransport private constructor(
     }
 
     override fun recoverPipe() {
-        // Use kernel-managed setInterface (USBDEVFS_SETINTERFACE) to reset BOTH host & camera
-        // DATA0/DATA1 toggles in lockstep, then drain any stale Bulk-In bytes.
-        runCatching { connection.setInterface(usbInterface) }
+        // Use ISO 15740 USB Still Image Class Device Reset (bmRequestType=0x21, bRequest=0x66)
+        // instead of raw CLEAR_FEATURE or SET_INTERFACE, then gently drain any stale Bulk-In bytes.
+        runCatching {
+            connection.controlTransfer(0x21, 0x66, 0, usbInterface.id, null, 0, 500)
+        }
         val drain = ByteArray(16 * 1024)
         for (i in 0 until 4) {
             val n = runCatching { connection.bulkTransfer(endpointIn, drain, drain.size, 60) }.getOrDefault(-1)

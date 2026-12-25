@@ -252,8 +252,12 @@ class MonitorViewModel : ViewModel() {
     }
 
     fun connectUsbDevice(usbManager: UsbManager, device: UsbDevice) {
-        if (_uiState.value.isConnecting) {
+        val cur = _uiState.value
+        if (cur.isConnecting) {
             _uiState.update { it.copy(statusText = "正在连接中，请稍候...") }
+            return
+        }
+        if (cur.isConnected && !cur.isDemoMode && cur.connectedDeviceId == device.deviceId && session?.isConnected == true) {
             return
         }
         viewModelScope.launch {
@@ -298,6 +302,7 @@ class MonitorViewModel : ViewModel() {
                         isConnected = false,
                         isConnecting = false,
                         connectedDeviceId = null,
+                        deviceSummary = null,
                         statusText = "USB 连接失败：${e.message ?: e.javaClass.simpleName}"
                     )
                 }

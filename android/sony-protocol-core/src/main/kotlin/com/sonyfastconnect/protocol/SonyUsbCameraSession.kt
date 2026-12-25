@@ -164,10 +164,11 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
         if (isMtpOnlyMode) return@withContext null
         commandMutex.withLock {
-            // α6400 / BIONZ X bodies require GetObjectInfo(0xFFFFC002) to prime the LiveView buffer once
-            // (and after a busy/stale gap), NOT on every single frame — skipping per-frame GetObjectInfo
-            // cuts USB-PTP round-trips in half and substantially raises LiveView FPS.
-            if (!skipLiveViewObjectInfo && !liveViewPrimed) {
+            // α6400 / BIONZ X (`0xC8`) REQUIRES GetObjectInfo(0xFFFFC002) before EVERY GetObject(0xFFFFC002)
+            // to snapshot the next LiveView frame — skipping it causes α6400 to stall/timeout on frame #2!
+            // Only newer BIONZ XR bodies (`0x12C`, e.g. A7M5) can skip per-frame GetObjectInfo once primed.
+            val requiresPerFrameObjectInfo = negotiatedProtocolVersion < 0x0000012C
+            if (!skipLiveViewObjectInfo && (requiresPerFrameObjectInfo || !liveViewPrimed)) {
                 val infoResp = channel.execute(
                     opCode = PtpOpCode.GET_OBJECT_INFO,
                     parameters = intArrayOf(PtpOpCode.SONY_LIVEVIEW_OBJECT_HANDLE),
