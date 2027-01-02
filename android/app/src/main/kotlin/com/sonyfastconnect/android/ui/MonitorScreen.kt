@@ -27,6 +27,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
 import com.sonyfastconnect.android.monitor.BuiltInCameraPresets
 import com.sonyfastconnect.android.monitor.CameraScenePreset
@@ -62,7 +64,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,16 +90,25 @@ private val ChipBg = Color(0xFF222226)
 fun MonitorScreen(
     viewModel: MonitorViewModel,
     onScanUsb: () -> Unit,
+    onDisconnect: () -> Unit = { viewModel.disconnect() },
     onPickCubeLut: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
     var lutToDelete by remember { mutableStateOf<SavedCubeLut?>(null) }
     var showSceneTips by remember { mutableStateOf(false) }
     var showPresetsDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     if (showSceneTips) {
         SceneTipsDialog(onDismiss = { showSceneTips = false })
+    }
+
+    if (showDiagnosticsDialog) {
+        DiagnosticsDialog(
+            reportProvider = { viewModel.buildDiagnosticReport() },
+            onDismiss = { showDiagnosticsDialog = false }
+        )
     }
 
     if (showPresetsDialog) {
@@ -155,10 +168,11 @@ fun MonitorScreen(
                 TopStatusBar(
                     state = state,
                     onScanUsb = onScanUsb,
-                    onDisconnect = { viewModel.disconnect() },
+                    onDisconnect = onDisconnect,
                     onCycleFps = { viewModel.cycleMaxFps() },
                     onOpenPresets = { showPresetsDialog = true },
-                    onOpenTips = { showSceneTips = true }
+                    onOpenTips = { showSceneTips = true },
+                    onOpenDiagnostics = { showDiagnosticsDialog = true }
                 )
                 ViewfinderBox(
                     state = state,
@@ -185,13 +199,17 @@ fun MonitorScreen(
                     onLongPressSaved = { lutToDelete = it },
                     onPickCubeLut = onPickCubeLut
                 )
-                InlinePropertyWheel(state = state, onSet = { c, v -> viewModel.setPropertyValue(c, v) })
+                InlinePropertyWheel(
+                    state = state,
+                    onSet = { c, v -> viewModel.setPropertyValue(c, v) },
+                    onStep = { c, d -> viewModel.stepPropertyValue(c, d) }
+                )
                 BottomControlDeck(
                     state = state,
                     onSelectProp = { viewModel.selectProperty(it) },
                     onShutter = { viewModel.triggerShutter() },
                     onToggleRec = { viewModel.toggleRecord() },
-                    onStepMf = { viewModel.stepManualFocus(it) }
+                    onStepMf = { viewModel.stepManualFocusSync(it) }
                 )
             }
         }
@@ -206,10 +224,11 @@ fun MonitorScreen(
             TopStatusBar(
                 state = state,
                 onScanUsb = onScanUsb,
-                onDisconnect = { viewModel.disconnect() },
+                onDisconnect = onDisconnect,
                 onCycleFps = { viewModel.cycleMaxFps() },
                 onOpenPresets = { showPresetsDialog = true },
-                onOpenTips = { showSceneTips = true }
+                onOpenTips = { showSceneTips = true },
+                onOpenDiagnostics = { showDiagnosticsDialog = true }
             )
             ViewfinderBox(
                 state = state,
@@ -227,13 +246,17 @@ fun MonitorScreen(
                 onLongPressSaved = { lutToDelete = it },
                 onPickCubeLut = onPickCubeLut
             )
-            InlinePropertyWheel(state = state, onSet = { c, v -> viewModel.setPropertyValue(c, v) })
+            InlinePropertyWheel(
+                    state = state,
+                    onSet = { c, v -> viewModel.setPropertyValue(c, v) },
+                    onStep = { c, d -> viewModel.stepPropertyValue(c, d) }
+                )
             BottomControlDeck(
                 state = state,
                 onSelectProp = { viewModel.selectProperty(it) },
                 onShutter = { viewModel.triggerShutter() },
                 onToggleRec = { viewModel.toggleRecord() },
-                onStepMf = { viewModel.stepManualFocus(it) }
+                onStepMf = { viewModel.stepManualFocusSync(it) }
             )
         }
     }
@@ -616,10 +639,62 @@ private fun LutStrip(
 @Composable
 private fun InlinePropertyWheel(
     state: MonitorUiState,
-    onSet: (Int, Long) -> Unit
+    onSet: (Int, Long) -> Unit,
+    onStep: (Int, Int) -> Unit
 ) {
     val activeProp = state.activePropCode?.let { state.properties[it] }
     if (activeProp != null && activeProp.isInteractive) {
+        if (activeProp.settableValues.isEmpty() && activeProp.supportsStepControl) {
+            // α6400 / BIONZ X (0xC8) step-only exposure controls (ISO / Shutter / Aperture / EV)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(DeckBg)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val steps = listOf(-3 to "-3档", -1 to "-1档", 1 to "+1档", 3 to "+3档")
+                steps.take(2).forEach { (delta, label) ->
+                    Surface(
+                        color = ChipBg,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.clickable { onStep(activeProp.code, delta) }
+                    ) {
+                        Text(
+                            text = label,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = activeProp.formattedCurrentValue(),
+                    color = CameraGold,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+                steps.drop(2).forEach { (delta, label) ->
+                    Surface(
+                        color = ChipBg,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.clickable { onStep(activeProp.code, delta) }
+                    ) {
+                        Text(
+                            text = label,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+            return
+        }
         LazyRow(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -654,7 +729,8 @@ private fun TopStatusBar(
     onDisconnect: () -> Unit,
     onCycleFps: () -> Unit,
     onOpenPresets: () -> Unit,
-    onOpenTips: () -> Unit
+    onOpenTips: () -> Unit,
+    onOpenDiagnostics: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -711,7 +787,21 @@ private fun TopStatusBar(
                 .clickable(onClick = onOpenTips)
                 .padding(horizontal = 7.dp, vertical = 4.dp)
         )
-        Spacer(Modifier.width(5.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = "日志",
+            color = Color.White.copy(alpha = 0.8f),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .background(ChipBg)
+                .clickable(onClick = onOpenDiagnostics)
+                .padding(horizontal = 6.dp, vertical = 4.dp)
+        )
+        Spacer(Modifier.width(4.dp))
         if (state.isConnected) {
             Text(
                 text = "${state.fps}fps",
@@ -764,7 +854,7 @@ private fun BottomControlDeck(
     onSelectProp: (Int) -> Unit,
     onShutter: () -> Unit,
     onToggleRec: () -> Unit,
-    onStepMf: (Int) -> Unit
+    onStepMf: suspend (Int) -> Unit
 ) {
     val hasLegacyStyle = state.properties[SonyPropertyCode.CREATIVE_LOOK] == null &&
         state.properties[SonyPropertyCode.LEGACY_CREATIVE_STYLE] != null
@@ -831,7 +921,7 @@ private fun BottomControlDeck(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceEvenly
         ) {
-            MfStepButton(label = "MF -", enabled = state.isConnected, step = -6, onStep = onStepMf)
+            MfStepButton(label = "MF -", enabled = state.isConnected, step = -2, onStep = onStepMf)
 
             Box(
                 contentAlignment = Alignment.Center,
@@ -857,7 +947,7 @@ private fun BottomControlDeck(
                     .clickable(enabled = state.isConnected && !state.isBusyAction, onClick = onToggleRec)
             ) {}
 
-            MfStepButton(label = "MF +", enabled = state.isConnected, step = 6, onStep = onStepMf)
+            MfStepButton(label = "MF +", enabled = state.isConnected, step = 2, onStep = onStepMf)
         }
     }
 }
@@ -867,7 +957,7 @@ private fun MfStepButton(
     label: String,
     enabled: Boolean,
     step: Int,
-    onStep: (Int) -> Unit
+    onStep: suspend (Int) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var isPressed by remember { mutableStateOf(false) }
@@ -880,16 +970,14 @@ private fun MfStepButton(
             detectTapGestures(
                 onPress = {
                     isPressed = true
-                    // First pulse wakes up α6400's MF distance bar; second pulse moves focus visibly on tap,
-                    // and holding continues driving the lens motor smoothly every 90ms until released.
+                    // Sequential suspend calls: each 0xD2D1 waits for the previous USB response
+                    // before firing the next step, preventing command backlog after release.
                     val driveJob = scope.launch {
                         onStep(step)
-                        delay(80)
-                        onStep(step)
-                        delay(140)
+                        delay(120)
                         while (true) {
                             onStep(step)
-                            delay(90)
+                            delay(80)
                         }
                     }
                     try {
@@ -1053,6 +1141,62 @@ private fun OneTapPresetsDialog(
         confirmButton = {
             if (isConnected) {
                 TextButton(onClick = onQuickLockMf) { Text("一键切 MF 锁焦") }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
+}
+
+@Composable
+private fun DiagnosticsDialog(
+    reportProvider: () -> String,
+    onDismiss: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    var reportText by remember { mutableStateOf(reportProvider()) }
+    var copied by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("USB-PTP 实时诊断日志", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "如遇参数无法调整或拍照异常，点击「一键复制」发给我即可 100% 精准定位。",
+                    fontSize = 11.sp,
+                    color = Color.White.copy(alpha = 0.72f)
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 340.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF101014))
+                        .padding(8.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = reportText,
+                        color = Color(0xFFE0E0E0),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 14.sp
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = {
+                    reportText = reportProvider()
+                    copied = false
+                }) { Text("刷新") }
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(reportText))
+                    copied = true
+                }) { Text(if (copied) "已复制✓" else "一键复制", color = CameraGold) }
             }
         },
         dismissButton = {

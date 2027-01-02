@@ -20,6 +20,7 @@ object SonyPropertyCode {
     const val PICTURE_PROFILE = 0xD24A
     const val BATTERY_LEVEL = 0xD218
     const val RECORDING_STATE = 0xD21D
+    const val FOCUS_INDICATION = 0xD213
 }
 
 data class SonyDeviceProperty(
@@ -28,12 +29,26 @@ data class SonyDeviceProperty(
     val writable: Boolean,
     val enabled: Int,
     val currentInt: Long,
-    val settableValues: List<Long>
+    val settableValues: List<Long>,
+    val formFlag: Int = 0
 ) {
+    val supportsStepControl: Boolean
+        get() = code == SonyPropertyCode.F_NUMBER ||
+            code == SonyPropertyCode.SHUTTER_SPEED ||
+            code == SonyPropertyCode.ISO ||
+            code == SonyPropertyCode.EXPOSURE_BIAS
+
     val isInteractive: Boolean
-        get() = writable && enabled == 1 && settableValues.isNotEmpty()
+        get() = (enabled == 1 || (supportsStepControl && enabled != 0)) &&
+            ((writable && settableValues.isNotEmpty()) || supportsStepControl)
 
     fun formattedCurrentValue(): String = format(code, currentInt)
+
+    fun diagnosticLine(): String {
+        val hex = code.toString(16).uppercase().padStart(4, '0')
+        val typeHex = dataType.toString(16).uppercase().padStart(4, '0')
+        return "0x$hex=${formattedCurrentValue()} (raw=$currentInt, t=0x$typeHex, w=$writable, en=$enabled, form=$formFlag, vals=${settableValues.size})"
+    }
 
     companion object {
         fun format(code: Int, value: Long): String = when (code) {
@@ -249,7 +264,8 @@ data class SonyDeviceProperty(
                     writable = (getSet and 0x01) != 0,
                     enabled = enabled,
                     currentInt = current,
-                    settableValues = settable
+                    settableValues = settable,
+                    formFlag = formFlag
                 )
             }
             return result

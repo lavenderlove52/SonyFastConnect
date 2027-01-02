@@ -14,6 +14,9 @@ import com.sonyfastconnect.protocol.SonyUsbCameraSession
 import com.sonyfastconnect.protocol.UsbCameraDeviceSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,7 +24,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class MonitorUiState(
     val isConnected: Boolean = false,
@@ -63,6 +68,7 @@ class MonitorViewModel : ViewModel() {
     private var propertyPollJob: Job? = null
     private var recordingTimerJob: Job? = null
     private var focusFadeJob: Job? = null
+    private val connectInFlight = AtomicBoolean(false)
     @Volatile
     private var lastPropertyWriteMs: Long = 0L
     private var lutStore: AndroidLutLibraryStore? = null
@@ -251,25 +257,43 @@ class MonitorViewModel : ViewModel() {
         _uiState.update { it.copy(statusText = message) }
     }
 
+    /** Builds a copyable diagnostic report of the current USB session, 0x9209 properties, and recent PTP traces. */
+    fun buildDiagnosticReport(): String {
+        val st = _uiState.value
+        val activeSession = session
+        val header = buildString {
+            appendLine("=== SonyFastConnect Android USB 诊断 ===")
+            appendLine("UI Connected: ${st.isConnected} | Demo: ${st.isDemoMode} | FPS: ${st.fps}/${st.maxFps} | REC: ${st.isRecording}")
+            appendLine("Status: ${st.statusText}")
+        }
+        return if (activeSession != null) {
+            header + activeSession.buildDiagnosticReport(st.properties)
+        } else {
+            header + "Session: null (未连接相机)\n"
+        }
+    }
+
     fun connectUsbDevice(usbManager: UsbManager, device: UsbDevice) {
         val cur = _uiState.value
-        if (cur.isConnecting) {
-            _uiState.update { it.copy(statusText = "正在连接中，请稍候...") }
-            return
-        }
         if (cur.isConnected && !cur.isDemoMode && cur.connectedDeviceId == device.deviceId && session?.isConnected == true) {
             return
         }
+        // Synchronously claim connectInFlight BEFORE launching coroutine so concurrent onCreate /
+        // ATTACHED / PERMISSION callbacks can never race to openDevice() + claimInterface().
+        if (!connectInFlight.compareAndSet(false, true)) {
+            _uiState.update { it.copy(statusText = "正在连接中，请稍候...") }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                isConnecting = true,
+                statusText = "正在通过 USB-PTP 连接 ${device.productName ?: "Sony 相机"}..."
+            )
+        }
         viewModelScope.launch {
-            disconnectInternal(force = false)
-            _uiState.update {
-                it.copy(
-                    isConnecting = true,
-                    statusText = "正在通过 USB-PTP 连接 ${device.productName ?: "Sony 相机"}..."
-                )
-            }
             var openedTransport: AndroidUsbBulkTransport? = null
             try {
+                disconnectInternal(force = false)
                 val transport = AndroidUsbBulkTransport.open(usbManager, device)
                 openedTransport = transport
                 val newSession = SonyUsbCameraSession(transport)
@@ -306,6 +330,8 @@ class MonitorViewModel : ViewModel() {
                         statusText = "USB 连接失败：${e.message ?: e.javaClass.simpleName}"
                     )
                 }
+            } finally {
+                connectInFlight.set(false)
             }
         }
     }
@@ -576,6 +602,20 @@ class MonitorViewModel : ViewModel() {
         }
     }
 
+    fun stepPropertyValue(code: Int, delta: Int) {
+        val activeSession = session ?: return
+        lastPropertyWriteMs = SystemClock.elapsedRealtime()
+        viewModelScope.launch {
+            try {
+                activeSession.stepProperty(code, delta)
+                delay(160)
+                refreshProperties()
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(statusText = "调节参数失败：${e.message}") }
+            }
+        }
+    }
+
     fun triggerShutter() {
         if (_uiState.value.isDemoMode && session == null) {
             _uiState.update { it.copy(statusText = "演示模式：咔嚓！已模拟释放快门") }
@@ -641,18 +681,22 @@ class MonitorViewModel : ViewModel() {
         }
     }
 
-    fun stepManualFocus(step: Int) {
+    suspend fun stepManualFocusSync(step: Int) {
         if (_uiState.value.isDemoMode && session == null) {
             _uiState.update { it.copy(statusText = "演示模式：MF 微调 ${if (step > 0) "+$step" else "$step"}") }
             return
         }
         val activeSession = session ?: return
+        try {
+            activeSession.stepManualFocus(step)
+        } catch (e: Throwable) {
+            _uiState.update { it.copy(statusText = "MF 微调失败：${e.message}") }
+        }
+    }
+
+    fun stepManualFocus(step: Int) {
         viewModelScope.launch {
-            try {
-                activeSession.stepManualFocus(step)
-            } catch (e: Throwable) {
-                _uiState.update { it.copy(statusText = "MF 微调失败：${e.message}") }
-            }
+            stepManualFocusSync(step)
         }
     }
 
@@ -787,44 +831,23 @@ class MonitorViewModel : ViewModel() {
         if (pausedForGallery || pausedForBackground) return
         liveViewJob?.cancel()
         liveViewJob = viewModelScope.launch(Dispatchers.IO) {
-            val processor = LiveViewMonitorProcessor()
-            var frameCount = 0
-            var windowStart = SystemClock.elapsedRealtime()
-            var lastFrameMs = 0L
-            var consecutiveErrors = 0
-            var consecutiveNulls = 0
-            val decodeOpts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-
-            while (isActive && !pausedForGallery && !pausedForBackground) {
-                val activeSession = session ?: break
-                val st = _uiState.value
-                val targetFps = st.maxFps.coerceIn(10, 30)
-                if (targetFps < 30) {
-                    val minIntervalMs = 1000L / targetFps
-                    val elapsed = SystemClock.elapsedRealtime() - lastFrameMs
-                    if (elapsed < minIntervalMs) {
-                        delay(minIntervalMs - elapsed)
+            // 2-stage Producer-Consumer pipeline:
+            // Producer (Dispatchers.IO) fetches USB frames back-to-back while Consumer (Dispatchers.Default)
+            // decodes JPEG & runs LUT/histogram/peaking in parallel, eliminating serial CPU stalls.
+            val frameChannel = Channel<ByteArray>(Channel.CONFLATED)
+            coroutineScope {
+                val consumer = launch(Dispatchers.Default) {
+                    val processor = LiveViewMonitorProcessor()
+                    var frameCount = 0
+                    var windowStart = SystemClock.elapsedRealtime()
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
                     }
-                }
-                try {
-                    val jpeg = activeSession.fetchLiveViewFrame()
-                    if (jpeg == null) {
-                        consecutiveNulls++
-                        if (consecutiveNulls == 25 && _uiState.value.liveFrame == null) {
-                            _uiState.update {
-                                it.copy(statusText = "等待相机出画面：请退出相机菜单/回放并轻按快门")
-                            }
-                        }
-                        delay(if (consecutiveNulls < 5) 6L else 25L)
-                        continue
-                    }
-                    consecutiveNulls = 0
-                    consecutiveErrors = 0
-                    val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, decodeOpts)
-                    if (decoded != null) {
-                        lastFrameMs = SystemClock.elapsedRealtime()
+                    for (jpeg in frameChannel) {
+                        if (!isActive || pausedForGallery || pausedForBackground) break
+                        val st = _uiState.value
+                        val targetFps = st.maxFps.coerceIn(10, 30)
+                        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, decodeOpts) ?: continue
                         val processed = processor.process(
                             src = decoded,
                             lut = activeLut,
@@ -854,15 +877,59 @@ class MonitorViewModel : ViewModel() {
                             )
                         }
                     }
-                } catch (e: Throwable) {
-                    if (!isActive) break
-                    consecutiveErrors++
-                    if (consecutiveErrors == 3 || consecutiveErrors % 15 == 0) {
-                        _uiState.update {
-                            it.copy(statusText = "取景异常：${e.message ?: e.javaClass.simpleName}")
+                }
+
+                try {
+                    var lastFrameMs = 0L
+                    var consecutiveErrors = 0
+                    var consecutiveNulls = 0
+
+                    while (isActive && !pausedForGallery && !pausedForBackground) {
+                        val activeSession = session ?: break
+                        if (activeSession.isControlActive) {
+                            delay(25)
+                            continue
+                        }
+                        val targetFps = _uiState.value.maxFps.coerceIn(10, 30)
+                        if (targetFps < 30) {
+                            val minIntervalMs = 1000L / targetFps
+                            val elapsed = SystemClock.elapsedRealtime() - lastFrameMs
+                            if (elapsed < minIntervalMs) {
+                                delay(minIntervalMs - elapsed)
+                            }
+                        }
+                        try {
+                            val jpeg = activeSession.fetchLiveViewFrame()
+                            if (jpeg == null) {
+                                if (!activeSession.isControlActive) {
+                                    consecutiveNulls++
+                                    if (consecutiveNulls == 25 && _uiState.value.liveFrame == null) {
+                                        _uiState.update {
+                                            it.copy(statusText = "等待相机出画面：请退出相机菜单/回放并轻按快门")
+                                        }
+                                    }
+                                }
+                                delay(if (activeSession.isControlActive) 25L else if (consecutiveNulls < 5) 6L else 25L)
+                                continue
+                            }
+                            consecutiveNulls = 0
+                            consecutiveErrors = 0
+                            lastFrameMs = SystemClock.elapsedRealtime()
+                            frameChannel.trySend(jpeg)
+                        } catch (e: Throwable) {
+                            if (!isActive) break
+                            consecutiveErrors++
+                            if (consecutiveErrors == 3 || consecutiveErrors % 15 == 0) {
+                                _uiState.update {
+                                    it.copy(statusText = "取景异常：${e.message ?: e.javaClass.simpleName}")
+                                }
+                            }
+                            delay(120)
                         }
                     }
-                    delay(120)
+                } finally {
+                    frameChannel.close()
+                    consumer.cancel()
                 }
             }
         }
@@ -872,22 +939,35 @@ class MonitorViewModel : ViewModel() {
         if (pausedForBackground) return
         propertyPollJob?.cancel()
         propertyPollJob = viewModelScope.launch(Dispatchers.IO) {
+            // Fetch properties immediately on connect so exposure/focus chips populate right away instead of showing "--" for 3s.
+            refreshProperties()
             while (isActive && !pausedForBackground) {
                 delay(3000)
                 if (SystemClock.elapsedRealtime() - lastPropertyWriteMs < 1500L) continue
+                if (session?.isControlActive == true) continue
                 refreshProperties()
             }
         }
     }
 
     private suspend fun disconnectInternal(force: Boolean) {
-        liveViewJob?.cancel(); liveViewJob = null
-        propertyPollJob?.cancel(); propertyPollJob = null
+        val oldLv = liveViewJob; liveViewJob = null
+        val oldPoll = propertyPollJob; propertyPollJob = null
         recordingTimerJob?.cancel(); recordingTimerJob = null
         focusFadeJob?.cancel(); focusFadeJob = null
         if (force) {
+            oldLv?.cancel()
+            oldPoll?.cancel()
             session?.forceClose()
         } else {
+            // Wait briefly for in-flight bulkTransfer loops to unwind cleanly before releasing the USB interface.
+            withTimeoutOrNull(1200L) {
+                oldLv?.cancelAndJoin()
+                oldPoll?.cancelAndJoin()
+            } ?: run {
+                oldLv?.cancel()
+                oldPoll?.cancel()
+            }
             session?.disconnect()
         }
         session = null

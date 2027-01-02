@@ -28,14 +28,17 @@ class AndroidUsbBulkTransport private constructor(
         if (data.isEmpty()) {
             // Zero-length packet (ZLP)
             val sent = connection.bulkTransfer(endpointOut, data, 0, timeoutMs)
-            if (sent < 0) throw UsbPtpException("USB bulkWrite ZLP failed")
+            if (sent < 0) throw UsbPtpException("USB bulkWrite ZLP failed", isIoError = true)
             return
         }
         while (offset < data.size) {
             val len = minOf(data.size - offset, 16 * 1024)
             val sent = connection.bulkTransfer(endpointOut, data, offset, len, timeoutMs)
             if (sent <= 0) {
-                throw UsbPtpException("USB bulkWrite failed at offset $offset/${data.size} (ret=$sent)")
+                throw UsbPtpException(
+                    "USB bulkWrite failed at offset $offset/${data.size} (ret=$sent)",
+                    isIoError = true
+                )
             }
             offset += sent
         }
@@ -44,7 +47,7 @@ class AndroidUsbBulkTransport private constructor(
     override fun bulkRead(buffer: ByteArray, timeoutMs: Int): Int {
         val read = connection.bulkTransfer(endpointIn, buffer, buffer.size, timeoutMs)
         if (read < 0) {
-            throw UsbPtpException("USB bulkRead failed (timeout=${timeoutMs}ms)")
+            throw UsbPtpException("USB bulkRead failed (timeout=${timeoutMs}ms)", isIoError = true)
         }
         return read
     }

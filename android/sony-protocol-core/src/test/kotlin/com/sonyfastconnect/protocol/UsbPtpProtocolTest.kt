@@ -2,10 +2,14 @@ package com.sonyfastconnect.protocol
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class UsbPtpProtocolTest {
     @Test
@@ -150,5 +154,91 @@ class UsbPtpProtocolTest {
         assertEquals(600, resp.data.size)
         assertEquals(0x2A, resp.data[0].toInt())
         assertEquals(0x3B, resp.data[599].toInt())
+    }
+
+    @Test
+    fun channelSkipsInterleavedEventAndUsesTxIdZeroForOpenSession() {
+        val writtenTxIds = mutableListOf<Int>()
+        val openResp = UsbPtpChannel.encodeContainer(PtpContainerType.RESPONSE, PtpResponseCode.OK, 0)
+        val eventPkt = UsbPtpChannel.encodeContainer(PtpContainerType.EVENT, 0x4006, 0)
+        val infoResp = UsbPtpChannel.encodeContainer(PtpContainerType.RESPONSE, PtpResponseCode.OK, 1)
+        val reads = ArrayDeque<ByteArray>().apply {
+            add(openResp)
+            add(eventPkt)
+            add(infoResp)
+        }
+        val fake = object : UsbBulkTransport {
+            override val maxPacketSizeIn = 512
+            override val maxPacketSizeOut = 512
+            override fun bulkWrite(data: ByteArray, timeoutMs: Int) {
+                val txId = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getInt(8)
+                writtenTxIds.add(txId)
+            }
+            override fun bulkRead(buffer: ByteArray, timeoutMs: Int): Int {
+                val next = reads.removeFirstOrNull() ?: return 0
+                System.arraycopy(next, 0, buffer, 0, next.size)
+                return next.size
+            }
+            override fun close() {}
+        }
+        val ch = UsbPtpChannel(fake)
+        assertEquals(PtpResponseCode.OK, ch.execute(PtpOpCode.OPEN_SESSION, intArrayOf(1)).code)
+        assertEquals(PtpResponseCode.OK, ch.execute(PtpOpCode.GET_DEVICE_INFO).code)
+        assertEquals(listOf(0, 1), writtenTxIds)
+    }
+
+    @Test
+    fun cancellationDoesNotCallRecoverPipe() {
+        var recoverCalls = 0
+        val fake = object : UsbBulkTransport {
+            override val maxPacketSizeIn = 512
+            override val maxPacketSizeOut = 512
+            override fun bulkWrite(data: ByteArray, timeoutMs: Int) {}
+            override fun bulkRead(buffer: ByteArray, timeoutMs: Int): Int {
+                throw CancellationException("cancelled")
+            }
+            override fun recoverPipe() {
+                recoverCalls++
+            }
+            override fun close() {}
+        }
+        assertFailsWith<CancellationException> {
+            UsbPtpChannel(fake).execute(PtpOpCode.GET_DEVICE_INFO)
+        }
+        assertEquals(0, recoverCalls)
+    }
+
+    @Test
+    fun parse9209LegacySingleArrayAndStepSupport() {
+        val buf = ByteBuffer.allocate(96).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putLong(2L)
+        // Prop 1: WHITE_BALANCE (single enum array on 0xC8)
+        buf.putShort(SonyPropertyCode.WHITE_BALANCE.toShort())
+        buf.putShort(0x0004)
+        buf.put(0x01)
+        buf.put(0x01)
+        buf.putShort(0x0002)
+        buf.putShort(0x0002)
+        buf.put(0x02)
+        buf.putShort(2)
+        buf.putShort(0x0002)
+        buf.putShort(0x0004)
+        // Prop 2: ISO (formFlag=0x00, step-only exposure control on 0xC8)
+        buf.putShort(SonyPropertyCode.ISO.toShort())
+        buf.putShort(0x0006)
+        buf.put(0x00)
+        buf.put(0x01)
+        buf.putInt(100)
+        buf.putInt(800)
+        buf.put(0x00)
+
+        val parsed = SonyDeviceProperty.parseAllFrom9209(buf.array().copyOf(buf.position()), dualEnumArrays = false)
+        assertEquals(2, parsed.size)
+        val iso = parsed[SonyPropertyCode.ISO]
+        assertNotNull(iso)
+        assertEquals(0, iso.formFlag)
+        assertTrue(iso.supportsStepControl)
+        assertTrue(iso.isInteractive)
+        assertFalse(parsed[SonyPropertyCode.WHITE_BALANCE]!!.supportsStepControl)
     }
 }

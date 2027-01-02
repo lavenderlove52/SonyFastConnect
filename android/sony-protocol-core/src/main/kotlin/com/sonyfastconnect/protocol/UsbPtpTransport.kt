@@ -3,6 +3,7 @@ package com.sonyfastconnect.protocol
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CancellationException
 
 /**
  * Low-level USB bulk transport abstraction so `sony-protocol-core` stays pure Kotlin & unit-testable.
@@ -47,7 +48,15 @@ class UsbPtpChannel(private val transport: UsbBulkTransport) {
         dataOut: ByteArray? = null,
         timeoutMs: Int = 5000
     ): UsbPtpResponse {
-        val txId = nextTransactionId++
+        // ISO 15740: OpenSession uses TransactionID 0 and resets subsequent transaction numbering to 1.
+        val txId = if (opCode == PtpOpCode.OPEN_SESSION) {
+            nextTransactionId = 1
+            0
+        } else {
+            val id = nextTransactionId++
+            if (nextTransactionId == 0 || nextTransactionId == -1) nextTransactionId = 1
+            id
+        }
         try {
             val cmdPacket = encodeContainer(
                 type = PtpContainerType.COMMAND,
@@ -70,10 +79,15 @@ class UsbPtpChannel(private val transport: UsbBulkTransport) {
                 }
             }
 
-            // Read Data (optional) followed by Response container
+            // Read Data (optional) followed by Response container; ignore any interleaved EVENT containers.
             var receivedData = ByteArray(0)
+            var eventSkips = 0
             while (true) {
                 val container = readContainer(timeoutMs)
+                if (container.type == PtpContainerType.EVENT && eventSkips < 8) {
+                    eventSkips++
+                    continue
+                }
                 if (container.transactionId != txId && container.transactionId != 0) {
                     throw UsbPtpException(
                         "USB-PTP transaction mismatch: expected $txId, got ${container.transactionId} (op=0x${opCode.toString(16)})"
@@ -99,13 +113,27 @@ class UsbPtpChannel(private val transport: UsbBulkTransport) {
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            // Never send CLEAR_FEATURE(ENDPOINT_HALT) on coroutine cancellation — resetting DATA0/DATA1
+            // toggle on a non-halted endpoint breaks subsequent Bulk-Out transfers on Sony α6400.
+            leftover = ByteArray(0)
+            leftoverOffset = 0
+            throw ce
         } catch (e: Throwable) {
             leftover = ByteArray(0)
             leftoverOffset = 0
-            runCatching { transport.recoverPipe() }
+            // Only send CLEAR_FEATURE(ENDPOINT_HALT) on genuine USB I/O transport errors (stall/timeout).
+            if (e is UsbPtpException && e.isIoError) {
+                runCatching { transport.recoverPipe() }
+            }
             if (e is UsbPtpException) {
                 if (e.message?.contains("op=0x") == true) throw e
-                throw UsbPtpException("${e.message} (op=0x${opCode.toString(16)})", e.responseCode, e)
+                throw UsbPtpException(
+                    "${e.message} (op=0x${opCode.toString(16)})",
+                    e.responseCode,
+                    e,
+                    e.isIoError
+                )
             }
             throw e
         }

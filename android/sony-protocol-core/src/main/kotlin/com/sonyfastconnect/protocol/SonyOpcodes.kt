@@ -61,5 +61,6 @@ object SonyControlCode {
 class UsbPtpException(
     message: String,
     val responseCode: Int? = null,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val isIoError: Boolean = false
 ) : Exception(message, cause)

@@ -10,6 +10,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 
 data class UsbCameraDeviceSummary(
     val manufacturer: String,
@@ -51,6 +52,14 @@ data class UsbCameraMediaItem(
 class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     private val channel = UsbPtpChannel(transport)
     private val commandMutex = Mutex()
+    private val controlMutex = Mutex()
+    private val controlActiveCount = AtomicInteger(0)
+    private val traceLock = Any()
+    private val recentTraces = ArrayDeque<String>(48)
+
+    /** True while a user control sequence (shutter / REC / AF / property / MF) is active so LiveView yields cleanly. */
+    val isControlActive: Boolean
+        get() = controlActiveCount.get() > 0
 
     @Volatile
     var isConnected: Boolean = false
@@ -63,10 +72,8 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     private var liveViewPrimed: Boolean = false
 
     @Volatile
-    private var negotiatedProtocolVersion: Int = 0x0000012C
-
-    @Volatile
-    private var pendingCaptureInRam: Boolean = false
+    var negotiatedProtocolVersion: Int = 0x0000012C
+        private set
 
     @Volatile
     var isMtpOnlyMode: Boolean = false
@@ -79,6 +86,62 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
     var deviceSummary: UsbCameraDeviceSummary? = null
         private set
 
+    private fun recordTrace(line: String) {
+        synchronized(traceLock) {
+            if (recentTraces.size >= 40) recentTraces.removeFirst()
+            recentTraces.addLast(line)
+        }
+    }
+
+    /** Formats a copyable plain-text diagnostic report of session state, key 0x9209 properties, and recent PTP traces. */
+    fun buildDiagnosticReport(properties: Map<Int, SonyDeviceProperty>): String {
+        val sb = StringBuilder()
+        val s = deviceSummary
+        sb.appendLine("Model: ${s?.model ?: "N/A"} (FW: ${s?.firmwareVersion ?: "N/A"})")
+        sb.appendLine("Protocol: 0x${negotiatedProtocolVersion.toString(16).uppercase()} | MTP-only: $isMtpOnlyMode | MediaList: $supportsMediaListing | Connected: $isConnected")
+        sb.appendLine("Total 0x9209 props: ${properties.size}")
+        val keyCodes = listOf(
+            SonyPropertyCode.SHUTTER_SPEED,
+            SonyPropertyCode.F_NUMBER,
+            SonyPropertyCode.ISO,
+            SonyPropertyCode.EXPOSURE_BIAS,
+            SonyPropertyCode.WHITE_BALANCE,
+            SonyPropertyCode.FOCUS_MODE,
+            SonyPropertyCode.FOCUS_AREA,
+            SonyPropertyCode.FOCUS_INDICATION,
+            SonyPropertyCode.DRIVE_MODE,
+            SonyPropertyCode.RECORDING_STATE,
+            SonyPropertyCode.BATTERY_LEVEL,
+            SonyPropertyCode.CREATIVE_LOOK,
+            SonyPropertyCode.LEGACY_CREATIVE_STYLE,
+            SonyPropertyCode.PICTURE_PROFILE
+        )
+        sb.appendLine("--- Key Properties ---")
+        for (c in keyCodes) {
+            val p = properties[c]
+            if (p != null) {
+                sb.appendLine(p.diagnosticLine())
+            }
+        }
+        sb.appendLine("--- Recent PTP Traces ---")
+        val snapshot = synchronized(traceLock) { recentTraces.toList() }
+        if (snapshot.isEmpty()) {
+            sb.appendLine("(none)")
+        } else {
+            for (t in snapshot) sb.appendLine(t)
+        }
+        return sb.toString()
+    }
+
+    private inline fun <T> withLiveViewPaused(block: () -> T): T {
+        controlActiveCount.incrementAndGet()
+        return try {
+            block()
+        } finally {
+            controlActiveCount.decrementAndGet()
+        }
+    }
+
     /**
      * Runs the Sony USB handshake:
      * - In "PC Remote" mode (`0x9201` advertised): OpenSession -> GetDeviceInfo -> SDIOConnect(1/2/3).
@@ -89,7 +152,6 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
             skipLiveViewObjectInfo = false
             liveViewPrimed = false
             isMtpOnlyMode = false
-            pendingCaptureInRam = false
 
             // 1. Open PTP Session 1.
             // IMPORTANT for Sony α6400: NEVER send CLOSE_SESSION (0x1003) on disconnect or reconnect!
@@ -155,15 +217,17 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
 
             deviceSummary = summary
             isConnected = true
+            recordTrace("connect OK: ${summary.model} proto=0x${negotiatedProtocolVersion.toString(16)} alreadyOpen=$alreadyOpen")
             summary
         }
     }
 
-    /** Fetches a single LiveView JPEG frame via USB-PTP `GetObject(0xFFFFC002)`. Returns `null` if busy. */
+    /** Fetches a single LiveView JPEG frame via USB-PTP `GetObject(0xFFFFC002)`. Returns `null` if busy or yielding. */
     suspend fun fetchLiveViewFrame(): ByteArray? = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
-        if (isMtpOnlyMode) return@withContext null
+        if (isMtpOnlyMode || isControlActive) return@withContext null
         commandMutex.withLock {
+            if (isControlActive) return@withLock null
             // α6400 / BIONZ X (`0xC8`) REQUIRES GetObjectInfo(0xFFFFC002) before EVERY GetObject(0xFFFFC002)
             // to snapshot the next LiveView frame — skipping it causes α6400 to stall/timeout on frame #2!
             // Only newer BIONZ XR bodies (`0x12C`, e.g. A7M5) can skip per-frame GetObjectInfo once primed.
@@ -215,117 +279,167 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
         }
     }
 
-    /** Updates an interactive property (ISO, Aperture, Shutter, EV, WB, FocusMode) via `0x9205`. */
+    /**
+     * Updates an interactive property via `0x9205`.
+     * On α6400 / BIONZ X (`0xC8`), exposure controls (ISO/Shutter/Aperture/EV) reject direct `0x9205`
+     * writes and require relative `Int16` stepping via `0x9207` (`SDIO_ControlDevice`), so we fall back
+     * automatically when both current and target values exist in `settableValues`.
+     */
     suspend fun setProperty(property: SonyDeviceProperty, newValue: Long) = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
-        val payload = SonyDeviceProperty.encodeValue(property.dataType, newValue)
-        commandMutex.withLock {
-            val resp = channel.execute(
-                opCode = PtpOpCode.SONY_SET_EXT_DEVICE_PROP,
-                parameters = intArrayOf(property.code),
-                dataOut = payload
-            )
-            if (resp.code != PtpResponseCode.OK) {
-                throw UsbPtpException("SetProp 0x${property.code.toString(16)} failed: 0x${resp.code.toString(16)}", resp.code)
+        withLiveViewPaused {
+            val payload = SonyDeviceProperty.encodeValue(property.dataType, newValue)
+            val respCode = commandMutex.withLock {
+                channel.execute(
+                    opCode = PtpOpCode.SONY_SET_EXT_DEVICE_PROP,
+                    parameters = intArrayOf(property.code),
+                    dataOut = payload
+                ).code
             }
+            recordTrace("0x9205 prop=0x${property.code.toString(16)} val=$newValue -> 0x${respCode.toString(16)}")
+            if (respCode == PtpResponseCode.OK) return@withLiveViewPaused
+
+            if (property.supportsStepControl) {
+                val curIdx = property.settableValues.indexOf(property.currentInt)
+                val tgtIdx = property.settableValues.indexOf(newValue)
+                if (curIdx >= 0 && tgtIdx >= 0 && curIdx != tgtIdx) {
+                    stepPropertyInternal(property.code, tgtIdx - curIdx)
+                    return@withLiveViewPaused
+                }
+            }
+            throw UsbPtpException("SetProp 0x${property.code.toString(16)} failed: 0x${respCode.toString(16)}", respCode)
         }
     }
 
     /**
-     * Drains any captured still photos waiting in the camera's PC Remote RAM buffer (`0xFFFFC001`).
-     * In α6400 USB PC Remote mode ("PC Only" or "PC+Camera"), Sony holds each shot in RAM until
-     * the host reads `0xFFFFC001`; while anything sits in that buffer, movie recording (`0xD2C8`)
-     * is rejected by the camera with "Writing to memory card / 文件正在写入中".
+     * Steps a relative exposure property (ISO / Shutter / Aperture / EV) on Sony `0xC8` bodies (α6400)
+     * via `0x9207` (`SONY_SDIO_CONTROL_DEVICE`) using signed Int16 step deltas.
      */
-    suspend fun drainPendingCaptures(maxObjects: Int = 5): Int = withContext(Dispatchers.IO) {
-        if (!isConnected) return@withContext 0
-        var drained = 0
-        for (i in 0 until maxObjects) {
-            val hasPending = commandMutex.withLock {
-                val info = channel.execute(
-                    opCode = PtpOpCode.GET_OBJECT_INFO,
-                    parameters = intArrayOf(PtpOpCode.SONY_CAPTURE_OBJECT_HANDLE),
-                    timeoutMs = 1500
-                )
-                info.code == PtpResponseCode.OK
-            }
-            if (!hasPending) break
-            val ok = commandMutex.withLock {
-                val obj = channel.execute(
-                    opCode = PtpOpCode.GET_OBJECT,
-                    parameters = intArrayOf(PtpOpCode.SONY_CAPTURE_OBJECT_HANDLE),
-                    timeoutMs = 15_000
-                )
-                obj.code == PtpResponseCode.OK
-            }
-            if (!ok) break
-            drained++
-            delay(50)
+    suspend fun stepProperty(code: Int, delta: Int) = withContext(Dispatchers.IO) {
+        if (!isConnected) throw UsbPtpException("Camera is not connected")
+        withLiveViewPaused {
+            stepPropertyInternal(code, delta)
         }
-        drained
     }
 
-    /** Triggers S1 half-press -> S2 full-press -> guaranteed release via `0x9207`, then drains PC Remote buffer. */
+    private suspend fun stepPropertyInternal(code: Int, delta: Int) {
+        val clamped = delta.coerceIn(-12, 12)
+        if (clamped == 0) return
+        val stepSign = if (clamped > 0) 1 else -1
+        val count = kotlin.math.abs(clamped)
+        val singlePayload = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(stepSign.toShort()).array()
+        for (i in 0 until count) {
+            val resp = commandMutex.withLock {
+                channel.execute(
+                    opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
+                    parameters = intArrayOf(code),
+                    dataOut = singlePayload
+                )
+            }
+            if (i == 0 || resp.code != PtpResponseCode.OK) {
+                recordTrace("0x9207 step prop=0x${code.toString(16)} d=$stepSign (${i + 1}/$count) -> 0x${resp.code.toString(16)}")
+            }
+            if (resp.code != PtpResponseCode.OK) {
+                throw UsbPtpException("StepProp 0x${code.toString(16)} failed: 0x${resp.code.toString(16)}", resp.code)
+            }
+            if (i + 1 < count) delay(35)
+        }
+    }
+
+    /**
+     * Polls Sony `0xD213` (FocusIndication) via changed-only `0x9209(1)` until AF locks or [maxWaitMs] expires.
+     * Matches proven iOS `PTPIPSession.pollAutofocusIndication` behavior.
+     */
+    private suspend fun pollAutofocusLock(maxWaitMs: Long, pollIntervalMs: Long = 75L): Int {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        var lastInd = 1
+        while (System.currentTimeMillis() < deadline) {
+            delay(pollIntervalMs)
+            val resp = runCatching {
+                commandMutex.withLock {
+                    channel.execute(PtpOpCode.SONY_GET_ALL_EXT_PROPS, intArrayOf(1), timeoutMs = 1500)
+                }
+            }.getOrNull()
+            if (resp != null && resp.code == PtpResponseCode.OK && resp.data.size >= 8) {
+                val changed = SonyDeviceProperty.parseAllFrom9209(
+                    data = resp.data,
+                    dualEnumArrays = negotiatedProtocolVersion >= 0x0000012C
+                )
+                val ind = changed[SonyPropertyCode.FOCUS_INDICATION]?.currentInt?.toInt()?.and(0xFFFF)
+                if (ind != null) {
+                    lastInd = ind
+                    if (ind == 0x0002 || ind == 0x0006 || ind == 0x0003) {
+                        return ind
+                    }
+                }
+            }
+        }
+        return lastInd
+    }
+
+    /**
+     * Triggers S1 half-press -> AF lock poll (up to 650ms, returns early on focus lock) ->
+     * S2 full-press (100ms) -> S2 release -> 50ms -> S1 release via `0x9207`, with LiveView paused
+     * so `0xFFFFC002` polling cannot interrupt α6400's AF/shutter state machine.
+     */
     suspend fun triggerShutter() = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
-        pendingCaptureInRam = true
-        sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 2)
-        try {
-            delay(120)
-            sendControlU16(SonyControlCode.SHUTTER_S2_FULL_PRESS, 2)
-            delay(80)
-        } finally {
-            withContext(NonCancellable) {
-                runCatching { sendControlU16(SonyControlCode.SHUTTER_S2_FULL_PRESS, 1) }
-                runCatching { sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 1) }
+        controlMutex.withLock {
+            withLiveViewPaused {
+                sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 2)
+                var afInd = 0
+                try {
+                    afInd = pollAutofocusLock(maxWaitMs = 650L, pollIntervalMs = 75L)
+                    sendControlU16(SonyControlCode.SHUTTER_S2_FULL_PRESS, 2)
+                    delay(100)
+                } finally {
+                    withContext(NonCancellable) {
+                        runCatching { sendControlU16(SonyControlCode.SHUTTER_S2_FULL_PRESS, 1) }
+                        delay(50)
+                        runCatching { sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 1) }
+                    }
+                }
+                recordTrace("shutter OK (afInd=0x${afInd.toString(16)})")
             }
-        }
-        // Let the shot land in the PC Remote RAM buffer and drain it so movie REC isn't blocked later.
-        delay(250)
-        val drained = runCatching { drainPendingCaptures(maxObjects = 3) }.getOrDefault(0)
-        if (drained > 0) {
-            pendingCaptureInRam = false
         }
     }
 
-    /**
-     * Toggles movie recording via `0xD2C8`.
-     * Only drains `0xFFFFC001` if a still photo was actually captured in this session (never sends
-     * `GetObjectInfo(0xFFFFC001)` while actively recording, which can stall α6400's USB pipe).
-     */
+    /** Toggles movie recording via `0xD2C8` with LiveView paused. */
     suspend fun toggleMovieRecord() = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
-        if (pendingCaptureInRam) {
-            val drained = runCatching { drainPendingCaptures(maxObjects = 3) }.getOrDefault(0)
-            pendingCaptureInRam = false
-            if (drained > 0) {
-                // Give α6400 a brief moment to exit PC Remote still-transfer state before starting REC.
-                delay(300)
-            }
-        }
-        sendControlU16(SonyControlCode.MOVIE_RECORD, 2)
-        try {
-            delay(150)
-        } finally {
-            withContext(NonCancellable) {
-                runCatching { sendControlU16(SonyControlCode.MOVIE_RECORD, 1) }
+        controlMutex.withLock {
+            withLiveViewPaused {
+                sendControlU16(SonyControlCode.MOVIE_RECORD, 2)
+                try {
+                    delay(150)
+                } finally {
+                    withContext(NonCancellable) {
+                        runCatching { sendControlU16(SonyControlCode.MOVIE_RECORD, 1) }
+                    }
+                }
+                recordTrace("movieRecord toggled")
             }
         }
     }
 
     /**
-     * Steps manual focus (`step` in -7..+7, negative = near, positive = far) via `0x9207` (`0xD2D1`).
+     * Steps manual focus via `0x9207` (`0xD2D1`), clamping to `-3..+3` on α6400 (`0xC8`)
+     * and `-7..+7` on newer `0x12C` bodies, with LiveView paused to prevent command contention.
      */
     suspend fun stepManualFocus(step: Int) = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
-        val clamped = step.coerceIn(-7, 7).toShort()
+        val maxStep = if (negotiatedProtocolVersion < 0x0000012C) 3 else 7
+        val clamped = step.coerceIn(-maxStep, maxStep).toShort()
         val payload = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(clamped).array()
-        commandMutex.withLock {
-            val resp = channel.execute(
-                opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
-                parameters = intArrayOf(SonyControlCode.MANUAL_FOCUS_STEP),
-                dataOut = payload
-            )
+        withLiveViewPaused {
+            val resp = commandMutex.withLock {
+                channel.execute(
+                    opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
+                    parameters = intArrayOf(SonyControlCode.MANUAL_FOCUS_STEP),
+                    dataOut = payload
+                )
+            }
+            recordTrace("0x9207 MF step=$clamped -> 0x${resp.code.toString(16)}")
             if (resp.code != PtpResponseCode.OK) {
                 throw UsbPtpException("MF 调焦被相机拒绝 (0x${resp.code.toString(16)})，请确认相机在 MF 模式且镜头支持电控对焦", resp.code)
             }
@@ -334,8 +448,7 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
 
     /**
      * Touch AF / Tracking at normalized `[0, 1] x [0, 1]` sensor coordinates (mapped to Sony 639x479 grid),
-     * followed by an S1 half-press (`0xD2C1`) so the lens actually focuses immediately without pressing the
-     * physical shutter button. Returns `true` if the camera accepted the AF point move, `false` if only S1 AF ran.
+     * followed by S1 half-press (`0xD2C1`) + AF lock poll with LiveView paused.
      */
     suspend fun setTouchFocus(nx: Float, ny: Float): Boolean = withContext(Dispatchers.IO) {
         if (!isConnected) throw UsbPtpException("Camera is not connected")
@@ -343,39 +456,45 @@ class SonyUsbCameraSession(private val transport: UsbBulkTransport) {
         val y = (ny.coerceIn(0f, 1f) * 479f).toInt()
         val packed = (x shl 16) or (y and 0xFFFF)
         val payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(packed).array()
-        val movedPoint = commandMutex.withLock {
-            var resp = channel.execute(
-                opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
-                parameters = intArrayOf(SonyControlCode.REMOTE_TOUCH),
-                dataOut = payload
-            )
-            if (resp.code != PtpResponseCode.OK) {
-                // α6400 / BIONZ X uses SetExtDeviceProp(0x9205) or SDIOControl(0x9207) on 0xD2DC (Flexible Spot)
-                resp = channel.execute(
-                    opCode = PtpOpCode.SONY_SET_EXT_DEVICE_PROP,
-                    parameters = intArrayOf(SonyControlCode.AF_AREA_POSITION),
-                    dataOut = payload
-                )
+        controlMutex.withLock {
+            withLiveViewPaused {
+                val movedPoint = commandMutex.withLock {
+                    var resp: UsbPtpResponse? = null
+                    if (negotiatedProtocolVersion >= 0x0000012C) {
+                        resp = channel.execute(
+                            opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
+                            parameters = intArrayOf(SonyControlCode.REMOTE_TOUCH),
+                            dataOut = payload
+                        )
+                    }
+                    if (resp == null || resp.code != PtpResponseCode.OK) {
+                        resp = channel.execute(
+                            opCode = PtpOpCode.SONY_SET_EXT_DEVICE_PROP,
+                            parameters = intArrayOf(SonyControlCode.AF_AREA_POSITION),
+                            dataOut = payload
+                        )
+                    }
+                    if (resp.code != PtpResponseCode.OK) {
+                        resp = channel.execute(
+                            opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
+                            parameters = intArrayOf(SonyControlCode.AF_AREA_POSITION),
+                            dataOut = payload
+                        )
+                    }
+                    recordTrace("touchAF ($x,$y) -> 0x${resp.code.toString(16)}")
+                    resp.code == PtpResponseCode.OK
+                }
+                sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 2)
+                try {
+                    pollAutofocusLock(maxWaitMs = 550L, pollIntervalMs = 75L)
+                } finally {
+                    withContext(NonCancellable) {
+                        runCatching { sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 1) }
+                    }
+                }
+                movedPoint
             }
-            if (resp.code != PtpResponseCode.OK) {
-                resp = channel.execute(
-                    opCode = PtpOpCode.SONY_SDIO_CONTROL_DEVICE,
-                    parameters = intArrayOf(SonyControlCode.AF_AREA_POSITION),
-                    dataOut = payload
-                )
-            }
-            resp.code == PtpResponseCode.OK
         }
-        // 0xD2DC only moves the AF point; trigger S1 half-press so the camera actually focuses immediately.
-        sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 2)
-        try {
-            delay(450)
-        } finally {
-            withContext(NonCancellable) {
-                runCatching { sendControlU16(SonyControlCode.SHUTTER_S1_HALF_PRESS, 1) }
-            }
-        }
-        movedPoint
     }
 
     /** Cancels active Touch Tracking via `0xD2E5`. */

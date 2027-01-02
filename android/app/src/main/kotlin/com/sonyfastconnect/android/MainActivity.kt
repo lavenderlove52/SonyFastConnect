@@ -147,6 +147,10 @@ class MainActivity : ComponentActivity() {
                         0 -> MonitorScreen(
                             viewModel = viewModel,
                             onScanUsb = { scanAndConnectSonyUsb() },
+                            onDisconnect = {
+                                viewModel.disconnect()
+                                galleryViewModel.onDisconnected()
+                            },
                             onPickCubeLut = { cubeLutPicker.launch(arrayOf("*/*")) }
                         )
                         1 -> GalleryScreen(
